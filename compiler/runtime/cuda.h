@@ -46,6 +46,12 @@ __device__ inline Team whole_block(float* shares) {
     return {int(blockIdx.x), int(blockDim.x), int(threadIdx.x), shares};
 }
 
+// Loads neighbours with one instruction. The address has to be a multiple of 2 or 4 numbers.
+__device__ inline float2 two(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ inline float4 four(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ inline uint2 two(const uint32_t* p) { return *reinterpret_cast<const uint2*>(p); }
+__device__ inline uint4 four(const uint32_t* p) { return *reinterpret_cast<const uint4*>(p); }
+
 // Which result does this thread of a kernel with sums compute?
 //
 // 32 threads that move together always take 32 neighbours along the last axis of the result

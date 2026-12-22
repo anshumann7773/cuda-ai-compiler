@@ -101,6 +101,7 @@ class Body:
         self.lines = []
         self.count = 0
         self.lane_variable = None
+        self.neighbours = False         # load several numbers with one instruction?
         self.lengths = []               # how long the sums are that a group of threads can share
 
     def write(self, depth, text):
@@ -125,6 +126,8 @@ class Body:
                 together = [s for s in ready if s.args[0] is variable and s.args[2] is size]
                 self.loop(together, variable, size, known, variables, depth, loops)
 
+        if self.neighbours:
+            self.load_neighbours(results, known, depth)
         uses = self.count_uses(results, known)
         for e, count in uses.items():       # arguments come before the formulas that use them
             if count > 1 and e.type in ("float", "word") and e.op not in ("float", "reduce") and not risky(e):
@@ -133,6 +136,26 @@ class Body:
                 self.write(depth, f"const {kind} {name} = {without_brackets(self.text(e, known))};")
                 known[e] = name
         return [without_brackets(self.text(e, known)) for e in results]
+
+    def load_neighbours(self, results, known, depth):
+        """A GPU thread can load 2 or 4 neighbours at once, if the address is a multiple of that."""
+        rows = {}                       # (tensor, address without its constant) -> {constant: load}
+        for e in unconditional_loads(results, known):
+            if e.type == "word" or e.type == "float" and e.value not in self.packed:
+                terms, constant = terms_of(self.layouts[e.value].address(e.args, e.value.shape))
+                rows.setdefault((e.value, tuple(terms.items())), {})[constant] = e
+        for (tensor, terms), loads in rows.items():
+            for width, kind in ((4, "four"), (2, "two")):
+                if any(factor % width for _, factor in terms):
+                    continue
+                for start in sorted(loads):
+                    together = [loads.get(start + k) for k in range(width)]
+                    if start % width or None in together or any(e in known for e in together):
+                        continue
+                    name = self.new_name("v")
+                    address = integer(expr.linear(dict(terms), start), self.load)
+                    self.write(depth, f"const auto {name} = {kind}({self.names(tensor)} + {address});")
+                    known.update((e, f"{name}.{part}") for e, part in zip(together, "xyzw"))
 
     @staticmethod
     def sums(results, known, variables):
@@ -306,6 +329,24 @@ def open_pairs(e, layouts, done):
     return done[e]
 
 
+def unconditional_loads(results, known):
+    """The loads that happen in any case, and not only if some condition is true."""
+    found, seen = [], set()
+
+    def visit(e):
+        if e in seen or e in known or e.type == "int" and e.op != "load":
+            return
+        seen.add(e)
+        if e.op == "load":
+            found.append(e)
+        elif e.op != "reduce":
+            for a in e.args[:1] if e.op == "select" else e.args:
+                visit(a)
+    for e in results:
+        visit(e)
+    return found
+
+
 def risky(e, done=None):
     """Could this formula read outside of an array? Then it has to stay behind its condition."""
     done = {} if done is None else done
@@ -315,6 +356,11 @@ def risky(e, done=None):
         else:
             done[e] = e.op != "select" and any(risky(a, done) for a in e.args)
     return done[e]
+
+
+def count_loads(value, places):
+    """How many different numbers all these copies of a formula load in one round."""
+    return len({e for p in places for e in expr.walk(expr.substitute(value, p)) if e.op == "load"})
 
 
 def c_type(tensor, layouts, packed):
@@ -344,22 +390,34 @@ class KernelCode:
         if self.jammed:                             # the jammed axis becomes the outermost loop
             self.space.insert(0, self.space.pop(jam))
         value, index = kernel.value, kernel.store_index
-        self.wide = 1
+        self.wide = self.scale = 1
         if target == "cuda":
             pairs = {as_int(t.shape[layouts[t].pairs]) for t in {e.value for e in kernel.loads()}
                      if layouts[t].pairs is not None}
-            value = expr.unroll(value, SHORT, pairs if kernel.kind == "each" else ())
+            value = expr.unroll(value, SHORT, pairs if kernel.kind == "each" else None)
+            self.body.neighbours = True
             last = self.space[-1][1] if len(self.space) > 1 else None
             if width > 1 and last is not None and last.op == "int" and last.value % width == 0:
                 self.wide = width
 
         copies = [{}]
-        for axis, count in ((0, width), (len(self.space) - 1, self.wide)):
-            if count > 1:
-                old, size = self.space[axis]
-                first = expr.var(old.value[0], 0, max(largest(size) - count, 0))
-                self.space[axis] = first, size
-                copies = [{**c, old: first + k} for c in copies for k in range(count)]
+        if width > 1:
+            old, size = self.space[0]
+            first = expr.var(old.value[0], 0, max(largest(size) - width, 0))
+            self.space[0] = first, size
+            copies = [{old: first + k} for k in range(width)]
+        if self.wide > 1:
+            # Which results along the last axis? If the 32 threads that move together take 32
+            # neighbours, and then the next 32, every load brings a full piece of memory. Four
+            # neighbours for each thread are better only if they share loads, as in a 3x3 window.
+            old, size = self.space[-1]
+            part = size.value // self.wide
+            far, near = expr.var(old.value[0], 0, part - 1), expr.var(old.value[0], 0, size.value - self.wide)
+            choices = [(far, [{old: far + k * part} for k in range(self.wide)], 1),
+                       (near, [{old: near + k} for k in range(self.wide)], self.wide)]
+            first, places, self.scale = min(choices, key=lambda choice: count_loads(value, choice[1]))
+            self.space[-1] = first, size
+            copies = [{**c, **p} for c in copies for p in places]
         layout = layouts[kernel.buffer]
         self.values = [open_pairs(expr.substitute(value, c), layouts, {}) for c in copies]
         self.addresses = [integer(layout.address([expr.substitute(i, c) for i in index], kernel.buffer.shape))
@@ -456,7 +514,7 @@ class KernelCode:
             body.write(1, "const int group = place.group;")
             self.decode("place.other", self.space[:-1])
             if self.space:
-                last, scale = self.space[-1][0].value[0], f" * {self.wide}" * (self.wide > 1)
+                last, scale = self.space[-1][0].value[0], f" * {self.scale}" * (self.scale > 1)
                 body.write(1, f"const int {last} = place.column{scale};")
             values = body.block(self.values, {}, self.variables, 1, "each")
             body.write(1, "if (group == 0 && place.exists) {")
@@ -499,8 +557,8 @@ class KernelCode:
             value = rest if k == 0 else f"{rest} % {counts[k]}"
             if k == 0 and self.jammed:
                 value = f"first + {brackets(rest)}" + f" * {self.width}" * (self.width > 1)
-            elif k == len(self.space) - 1 and self.wide > 1:
-                value = f"{value} * {self.wide}"
+            elif k == len(self.space) - 1 and self.scale > 1:
+                value = f"{value} * {self.scale}"
             self.body.write(1, f"const int {v.value[0]} = {value};")
             rest = f"{rest} / {counts[k]}"
 

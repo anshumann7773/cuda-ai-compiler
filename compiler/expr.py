@@ -9,6 +9,7 @@ An `Expr` is one node of a formula, such as `x[t, i] * w[r, i]`. There are three
 Equal formulas are the same Python object, because `make` looks up every new one in a
 table. So `a is b` compares whole formulas, and work that appears twice is found for free.
 """
+import functools
 import math
 
 _table = {}
@@ -277,6 +278,9 @@ def unroll(e, short, pairs, done=None):
 
     short   loops with at most this many rounds disappear completely
     pairs   outermost loops over these sizes take two rounds at once
+
+    With `pairs`, a loop over simple products even takes four rounds at once. The numbers that
+    it needs are often neighbours in memory, so one instruction can load several of them.
     """
     done = {} if done is None else done
     if e in done or not e.args:
@@ -290,10 +294,14 @@ def unroll(e, short, pairs, done=None):
             result = substitute(body, {variable: wrap(0, "int")})
             for k in range(1, size.value):
                 result = join(result, substitute(body, {variable: wrap(k, "int")}))
-        elif size.value in pairs and size.value % 2 == 0 and variable.value[0] == "i0":
-            loop = var("i0", 0, size.value // 2 - 1)
-            halves = [substitute(body, {variable: loop * 2 + k}) for k in (0, 1)]
-            result = reduce(result.value, loop, wrap(size.value // 2, "int"), join(*halves))
+        elif pairs is not None and variable.value[0] == "i0":
+            simple = body.op == "mul" and size.value % 4 == 0 and size.value >= 16
+            step = 4 if simple else 2 if size.value in pairs and size.value % 2 == 0 else 1
+            if step > 1:
+                loop = var("i0", 0, size.value // step - 1)
+                rounds = [substitute(body, {variable: loop * step + k}) for k in range(step)]
+                result = reduce(result.value, loop, wrap(size.value // step, "int"),
+                                functools.reduce(join, rounds))
     done[e] = result
     return result
 

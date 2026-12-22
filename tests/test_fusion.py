@@ -118,3 +118,9 @@ def test_kernels_that_do_not_need_each_other_share_a_level():
     kernels = source.count("_stage(t.team")
     waits = source.count("wait_for_all(")
     assert waits < kernels - 1              # one by one, there would be a wait between any two
+
+
+def test_neighbours_are_loaded_with_one_instruction():
+    source = c.compile([x @ table(64, 32)], "fake").source
+    assert "four(x_in + " in source
+    assert c.compile([x @ table(64, 32)], "cpu").source.count("four(") == 0
