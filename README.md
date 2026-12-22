@@ -5,7 +5,7 @@ A small compiler that takes a neural network and writes the **CUDA** kernels for
 It compiles the networks of two earlier projects:
 
 - the U-Net of [gpu-fluid-sim](https://github.com/anshumann7773/gpu-fluid-sim), which predicts the flow around an obstacle, from an ONNX file
-- SmolLM2, the language model of [cuda-llm-engine](https://github.com/anshumann7773/cuda-llm-engine), where every kernel was written by hand
+- SmolLM2, the language model of [cuda-llm-engine](https://github.com/anshumann7773/cuda-llm-engine), which has its own kernels
 
 ## An example
 
@@ -42,23 +42,24 @@ Measured on a Tesla T4 in Google Colab, medians of 3 runs. All versions compute 
 
 | | reading a prompt | writing |
 |---|---|---|
-| **This compiler** | **7,705** | **312** |
-| My hand-written engine, first version | 2,209 | 122 |
-| My hand-written engine, optimised, same 16-bit weights | 10,981 | 292 |
+| **This compiler** | **6,791** | **380** |
+| cuda-llm-engine, first version | 2,209 | 122 |
+| cuda-llm-engine, 16-bit weights | 10,981 | 292 |
+| cuda-llm-engine, 16-bit weights and one launch per token | 11,035 | 417 |
 | PyTorch, float16 | 6,531 | 26 |
 | PyTorch, float16, `torch.compile` | not measured | 268 |
 
-The optimised engine gets further with two ideas the compiler does not have: 8-bit weights and one kernel launch for a whole token (525 tokens per second together).
+The numbers come from different Colab sessions. In an earlier one, the compiler read 7,705 tokens per second with the same kernels. With 8-bit weights, which the compiler does not have, cuda-llm-engine writes 525.
 
 **U-Net of the fluid simulator**, one image, including the copies to and from the GPU:
 
 | | time |
 |---|---|
-| **This compiler** | **1.9 ms** |
-| PyTorch | 4.4 ms |
-| PyTorch with `torch.compile` | 2.9 to 4.0 ms, in two sessions |
+| **This compiler** | **1.8 ms** |
+| PyTorch | 4.0 ms |
+| PyTorch with `torch.compile` | 2.9 to 4.0 ms, in three sessions |
 
-One image is a small job, which suits a compiler that saves launches. Larger batches were not measured.
+One image is a small job. Larger batches were not measured.
 
 What each optimisation brings is in [3. What it brings](docs/03-measurements.md).
 
@@ -69,7 +70,7 @@ What each optimisation brings is in [3. What it brings](docs/03-measurements.md)
 | Read the network | [onnx_import.py](models/onnx_import.py), [tensor.py](compiler/tensor.py) | every tensor becomes a shape and a formula |
 | Simplify | [expr.py](compiler/expr.py) | reshaping and slicing cancel out, equal work is found |
 | Fuse | [fuse.py](compiler/fuse.py) | decides what to store, joins the rest into kernels |
-| Plan the memory | [plan.py](compiler/plan.py) | order of the numbers, unroll and jam, shared memory |
+| Plan the memory | [plan.py](compiler/plan.py) | order of the numbers, unroll and jam, shared memory, order of the kernels |
 | Write the code | [codegen.py](compiler/codegen.py) | CUDA or C++, compiled by `nvcc` or the C++ compiler |
 
 The explanations: [1. Tensors are formulas](docs/01-tensors-are-formulas.md), [2. Which kernels, and where the numbers lie](docs/02-fusion-and-memory.md) and [3. What it brings](docs/03-measurements.md).

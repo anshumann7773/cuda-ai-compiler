@@ -8,35 +8,39 @@ SmolLM2-135M, reading a prompt of 256 tokens and then writing 128:
 
 | | kernels per run | reading, tokens/s | writing, tokens/s |
 |---|---|---|---|
-| one kernel per operation | 1,298 | 271 | 102 |
-| + fusion | 392 | 274 | 125 |
-| + memory layout | 392 | 2,522 | 217 |
-| + unroll and jam | 392 | 5,080 | 220 |
-| + 16-bit weights | 392 | 7,705 | 312 |
+| one kernel per operation | 1,298 | 270 | 103 |
+| + fusion | 392 | 272 | 120 |
+| + memory layout | 392 | 2,286 | 218 |
+| + unroll and jam | 392 | 4,636 | 218 |
+| + 16-bit weights | 392 | 7,235 | 312 |
+| + one launch | 392 | 6,791 | 380 |
 
 **Fusion** removes two thirds of the kernels, but it hardly helps with reading. There, almost all of the time goes into the large matrix multiplies, and fusion does not make those faster.
 
-**The memory layout** matters most: reading becomes 9 times faster. Before, 32 threads that move together loaded numbers from 32 distant places.
+**The memory layout** matters most: reading becomes 8 times faster. Before, 32 threads that move together loaded numbers from 32 distant places.
 
 **Unroll and jam** doubles the reading speed, but does nothing for writing. With a single token there is only one row, so there are no neighbouring tokens to share the weights with.
 
 **16-bit weights** help both. Half as many bytes have to come from memory, and one instruction loads two weights.
 
+**One launch** makes writing 22% faster. A prompt of 256 tokens still uses separate kernels, so reading should not change. The 6% difference shows how much such numbers vary: in another session, the version with 16-bit weights read 7,705 tokens per second.
+
 ## The U-Net
 
 | | kernels | time |
 |---|---|---|
-| one kernel per operation | 128 | 3.09 ms |
-| + fusion | 39 | 2.91 ms |
-| + memory layout | 39 | 2.86 ms |
-| + unroll and jam | 39 | 1.94 ms |
-| + 16-bit weights | 39 | 1.92 ms |
-| PyTorch | | 4.39 ms |
-| PyTorch with `torch.compile` | | 4.03 ms |
+| one kernel per operation | 128 | 2.91 ms |
+| + fusion | 39 | 2.71 ms |
+| + memory layout | 39 | 2.68 ms |
+| + unroll and jam | 39 | 1.79 ms |
+| + 16-bit weights | 39 | 1.77 ms |
+| + one launch | 39 | 1.76 ms |
+| PyTorch | | 3.95 ms |
+| PyTorch with `torch.compile` | | 2.98 ms |
 
-The weights of this network are real 32-bit numbers, so the compiler cannot pack them.
+The last two steps change nothing here. The weights of this network are real 32-bit numbers, and its kernels are so large that the compiler never uses a single launch.
 
-`torch.compile` took 2.93 ms in an earlier session, so its time varies. The compiler was faster in both.
+In two other sessions, PyTorch took 4.4 and 4.5 ms, `torch.compile` 2.9 and 4.0 ms, and the compiler 1.9 ms both times.
 
 ## Learning from the first try
 
@@ -47,12 +51,23 @@ The first version read 3,091 tokens per second and wrote 179. The profile pointe
 
 Blocks with split sums also became smaller, 256 threads and not 512, and threads that need the same weights now sit in the same block.
 
-Now it reads 2.5 times and writes 1.7 times as fast. All changes were measured together, so these numbers do not say how much each one brought.
+After that it read 7,705 tokens per second and wrote 312, so 2.5 and 1.7 times as many. All changes were measured together, so these numbers do not say how much each one brought.
+
+## More threads, but slower
+
+A T4 processor can hold 1,024 threads. In the single launch, that was slower than 512:
+
+| threads per block | writing, tokens/s |
+|---|---|
+| 1,024 | 288 |
+| 512 | 391 |
+
+All threads of a processor share its registers. With 1,024 threads, each gets 64. The compiled kernel needs up to 128, so `nvcc` had to move numbers to slower memory and back (`-Xptxas -v` shows this as *spill*). With 512 threads, nothing is moved. That is the most likely reason; it was not tested on its own.
 
 ## Where the rest of the time goes
 
-- **Writing:** a token takes about 3.2 ms and needs 392 kernel launches. Many kernels finish in about 10 microseconds, close to the least a launch takes in this measurement. The hand-written engine puts a whole token into one launch. Also, 576 results make only 18 blocks, so at least 22 of the T4's 40 processors have nothing to do in those kernels.
-- **Reading:** the hand-written engine is 1.4 times as fast. Its threads copy parts of the inputs into shared memory first. The compiler does not do that yet.
+- **Writing:** a token takes 2.6 ms. Reading all 16-bit weights once, about 270 MB, would take about 1.1 ms at the 241 GB/s that cuda-llm-engine measured. The rest is waiting: about 300 times, all blocks wait for each other, and in most stages many processors have little to do.
+- **Reading:** cuda-llm-engine is 1.4 to 1.6 times as fast. Its threads copy parts of the inputs into shared memory first. The compiler does not do that yet.
 
 ## Test yourself
 
@@ -60,4 +75,5 @@ Now it reads 2.5 times and writes 1.7 times as fast. All changes were measured t
 2. Why does unroll and jam do nothing for a single token?
 3. 576 results, 256 threads per block, 8 groups of 32: how many blocks are there? How many threads work on one result?
 4. Why does each version run several times, in turns with the others?
-5. What would you build next to make writing faster, and how would you check that it worked?
+5. Why can fewer threads be faster?
+6. What would you build next to make writing faster, and how would you check that it worked?

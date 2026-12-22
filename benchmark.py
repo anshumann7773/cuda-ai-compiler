@@ -25,11 +25,12 @@ from models.onnx_import import load
 ROOT = Path(__file__).resolve().parent
 LLM = ROOT / "models/SmolLM2-135M-Instruct"
 VERSIONS = {            # each version adds one optimisation
-    "one kernel per operation": c.Options(fuse=False, layout=False, jam=1, pack=False),
-    "+ fusion": c.Options(layout=False, jam=1, pack=False),
-    "+ memory layout": c.Options(jam=1, pack=False),
-    "+ unroll and jam": c.Options(pack=False),
-    "+ 16-bit weights": c.Options(),
+    "one kernel per operation": c.Options(fuse=False, one_launch=False, layout=False, jam=1, pack=False),
+    "+ fusion": c.Options(one_launch=False, layout=False, jam=1, pack=False),
+    "+ memory layout": c.Options(one_launch=False, jam=1, pack=False),
+    "+ unroll and jam": c.Options(one_launch=False, pack=False),
+    "+ 16-bit weights": c.Options(one_launch=False),
+    "+ one launch": c.Options(),
 }
 PROMPT = [5 + 37 * i for i in range(256)]       # any 256 tokens do, only the speed matters
 COUNT = {"cpu": 24, "cuda": 128}                # tokens to write

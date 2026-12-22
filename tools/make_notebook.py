@@ -43,7 +43,7 @@ set -e
 cd /content/cuda-ai-compiler
 python benchmark.py --target cuda --profile --fluid ../gpu-fluid-sim
 cat results/benchmark_cuda.json"""),
-    ("markdown", "## 5. The same language model with kernels written by hand"),
+    ("markdown", "## 5. The same language model with the kernels of cuda-llm-engine"),
     ("code", """%%bash
 set -e
 cd /content/cuda-llm-engine

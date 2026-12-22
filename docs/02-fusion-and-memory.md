@@ -42,9 +42,9 @@ There is a limit to this. One token still gives only 576 / 32 = 18 blocks, and a
 
 32 GPU threads move together, and memory arrives in pieces of up to 128 bytes, or 32 numbers. It is ideal if the 32 threads need 32 neighbours. A CPU core works alone and prefers the numbers of one sum side by side.
 
-In the LLM engine, that was a decision by hand. Here `choose_layouts` in [plan.py](../compiler/plan.py) tries each axis of a tensor as the innermost one and estimates how many pieces of memory all kernels need together. It picks columns for the GPU and rows for the CPU, from the same network.
+In the LLM engine, that was decided separately for every kernel. Here `choose_layouts` in [plan.py](../compiler/plan.py) tries each axis of a tensor as the innermost one and estimates how many pieces of memory all kernels need together. It picks columns for the GPU and rows for the CPU, from the same network.
 
-It also changes something that was missed by hand in the first version: the keys in the KV cache. Neighbouring threads compare one query with *different* tokens, so the compiler puts the same number of all tokens side by side.
+It also changes something that the first version of the engine missed: the keys in the KV cache. Neighbouring threads compare one query with *different* tokens, so the compiler puts the same number of all tokens side by side.
 
 ## Unroll and jam
 
@@ -65,11 +65,21 @@ The code generator needs little for this. It writes the formula 16 times, and be
 - **Two weights per load.** On the GPU, two 16-bit weights that a sum needs one after the other are stored in one 32-bit word, so one instruction loads both.
 - **Shared memory for temporary tensors.** Once the last kernel has read a tensor, its place is free for another one.
 
+## One launch for everything
+
+Starting a kernel takes several microseconds. For one token, the language model needs 392 kernels that each have only a little to do, so starting them costs more than their work.
+
+So the compiler also writes one large kernel, `all_kernels`, with all others as *stages*. It is started once. One block per processor stays on the GPU until the end, and `Teams` in [cuda.h](../compiler/runtime/cuda.h) deals out the work of each stage.
+
+- **Waiting.** A stage may only start when the numbers that it reads are finished, also those from other blocks. `__syncthreads()` works only inside a block, so `wait_for_all` counts in global memory how many blocks have arrived.
+- **Waiting less often.** The queries, keys and values of a layer do not need each other. `sort_by_levels` puts such kernels side by side, with no wait in between. Then their results must not share memory, so the memory is planned after the sorting.
+- **When.** The stages do without unroll and jam. The program decides at every start: a few tokens use the single launch, a long prompt uses separate kernels.
+
 ## How it is tested
 
 - **Random networks.** `tests/test_random.py` builds networks out of random steps and compares them with NumPy, with random optimisations switched off. This found a real bug: a network whose result was directly one of its inputs returned garbage.
 - **Real networks** are compared with PyTorch.
-- **CUDA without a GPU.** The kernels also run on the CPU through a [small stand-in](../compiler/runtime/fake/cuda_runtime.h), with all threads in both orders. If threads do not wait for each other correctly, the results usually differ.
+- **CUDA without a GPU.** The kernels also run on the CPU through a [small stand-in](../compiler/runtime/fake/cuda_runtime.h), with all threads in both orders. Four blocks run at the same time, because `wait_for_all` needs that. If threads or blocks do not wait for each other correctly, the results usually differ.
 - **Which kernels come out** is tested too. A compiler can be right and still have lost an optimisation.
 
 ## Test yourself
@@ -79,4 +89,5 @@ The code generator needs little for this. It writes the formula 16 times, and be
 3. Why does the GPU want the weights by columns and the CPU by rows?
 4. What does unroll and jam save, and what limits how far you can take it?
 5. Two temporary tensors share memory. What would go wrong if the compiler got the last use of one of them wrong?
-6. Where can this cost estimate be wrong? What would you measure to improve it?
+6. Why does `wait_for_all` need `__threadfence()`? And what would happen if there were more blocks than the GPU can run at the same time?
+7. Where can this cost estimate be wrong? What would you measure to improve it?

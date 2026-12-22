@@ -1,6 +1,6 @@
 """A Llama-style language model, written with the compiler's tensors.
 
-The same model as in the cuda-llm-engine project, where every kernel is written by hand.
+The same model as in the cuda-llm-engine project, which has its own kernels.
 Here the model only says what to compute. The kernels are the compiler's work.
 """
 import numpy as np
