@@ -1,0 +1,594 @@
+"""Writes kernels as C++ or CUDA code.
+
+`Body` turns formulas into statements and is the same for both languages. The rest of the
+file puts the loops or threads of each language around it.
+"""
+import re
+
+import numpy as np
+
+from compiler import expr
+from compiler.expr import terms_of, wrap
+from compiler.fuse import inside
+from compiler.plan import SHORT
+from compiler.tensor import as_int, largest
+
+
+LANES = 16          # results that a CPU core computes together, as in runtime/cpu.h
+
+
+def number(value):
+    if value == float("inf"): return "INFINITY"
+    if value == float("-inf"): return "-INFINITY"
+    text = f"{np.float32(value):.9g}"
+    return text + ("f" if "." in text or "e" in text else ".0f")
+
+
+def integer(e, rename=None):
+    """An int formula as C code, without brackets around it."""
+    if e.op == "int": return str(e.value)
+    if e.op == "var": return e.value[0]
+    if e.op == "product": return "*".join(brackets(integer(a, rename)) for a in e.args)
+    if e.op == "div": return f"{brackets(integer(e.args[0], rename))} / {e.value}"
+    if e.op == "mod": return f"{brackets(integer(e.args[0], rename))} % {e.value}"
+    if e.op == "load": return rename(e)
+    terms, constant = terms_of(e)
+    parts = [(f, integer(p, rename)) for p, f in terms.items()] + [(constant, None)] * bool(constant)
+    # The largest steps first, constants last, and nothing negative at the start.
+    parts.sort(key=lambda part: (part[0] < 0, part[1] is None, -abs(part[0])))
+    text = ""
+    for factor, part in parts:
+        size = abs(factor)
+        piece = str(size) if part is None else part if size == 1 else f"{size}*{brackets(part)}"
+        if part is not None and size == 1 and factor < 0 and " + " in part:
+            piece = brackets(part)
+        sign = "-" if factor < 0 else "+"
+        text += f" {sign} {piece}" if text else ("-" if factor < 0 else "") + piece
+    return text
+
+
+def brackets(text):
+    return text if re.fullmatch(r"[\w.]+(\[[^\[\]]*\])?", text) else f"({text})"
+
+
+class Names:
+    """Short and unique names for the arrays that a kernel uses."""
+
+    def __init__(self):
+        self.of = {}
+
+    def __call__(self, tensor):
+        if tensor not in self.of:
+            words = [w for w in re.split(r"\W+", tensor.name) if w and not w.isdigit() and w != "weight"]
+            base = words[-1] if words else "table"
+            if tensor.kind in ("map", "reduce", "view"):
+                base = tensor.operation or tensor.kind
+            base = re.sub(r"^(?=\d)", "_", base)
+            if base in ("x", "y", "float", "int"): base += "_in"
+            name, count = base, 1
+            while name in self.of.values():
+                count += 1
+                name = f"{base}_{count}"
+            self.of[tensor] = name
+        return self.of[tensor]
+
+
+def added_parts(e):
+    return [p for a in e.args for p in added_parts(a)] if e.op == "add" else [e]
+
+
+def nested_loops(sums):
+    """A sum of sums needs only one total. Returns the loops as (variable, size), and what to add."""
+    nest, bodies = [], sums
+    while all(b.op == "reduce" and b.value == s.value and b.args[0] is bodies[0].args[0]
+              and b.args[2] is bodies[0].args[2] for s, b in zip(sums, bodies)):
+        nest.append((bodies[0].args[0], bodies[0].args[2]))
+        bodies = [b.args[1] for b in bodies]
+    if any(e.op == "reduce" for b in bodies for e in expr.walk(b)):
+        return nest[:1], [s.args[1] for s in sums]          # not that simple
+    return nest, bodies
+
+
+class Body:
+    """Turns formulas into C statements.
+
+    The order inside a block is: first the loops for all sums, then numbers that are used more
+    than once, then the results. Sums over the same range share one loop.
+    """
+
+    def __init__(self, layouts, packed, names):
+        self.layouts, self.packed, self.names = layouts, packed, names
+        self.lines = []
+        self.count = 0
+        self.lane_variable = None
+        self.lengths = []               # how long the sums are that a group of threads can share
+
+    def write(self, depth, text):
+        self.lines.append("    " * depth + text)
+
+    def new_name(self, base):
+        self.count += 1
+        return f"{base}{self.count}"
+
+    def block(self, results, known, variables, depth, loops):
+        """Writes everything that `results` need and returns one C expression for each.
+
+        known      formulas that already have a name, extended here
+        variables  the variables that have a value at this point
+        loops      how to write the outermost loops: see `loop`
+        """
+        while waiting := self.sums(results, known, variables):
+            # A sum may need other sums first: softmax needs the maximum before it can add up.
+            ready = [s for s in waiting
+                     if not any(e in waiting for e in expr.walk(s.args[1]))]
+            for variable, size in dict.fromkeys((s.args[0], s.args[2]) for s in ready):
+                together = [s for s in ready if s.args[0] is variable and s.args[2] is size]
+                self.loop(together, variable, size, known, variables, depth, loops)
+
+        uses = self.count_uses(results, known)
+        for e, count in uses.items():       # arguments come before the formulas that use them
+            if count > 1 and e.type in ("float", "word") and e.op not in ("float", "reduce") and not risky(e):
+                name = self.new_name("v")
+                kind = "float" if e.type == "float" else "uint32_t"
+                self.write(depth, f"const {kind} {name} = {without_brackets(self.text(e, known))};")
+                known[e] = name
+        return [without_brackets(self.text(e, known)) for e in results]
+
+    @staticmethod
+    def sums(results, known, variables):
+        found, seen = [], set()
+
+        def visit(e):
+            if e in seen or e in known:
+                return
+            seen.add(e)
+            if e.op == "reduce" and e.free <= variables:
+                found.append(e)
+            for a in e.args:
+                visit(a)
+        for e in results:
+            visit(e)
+        return found
+
+    @staticmethod
+    def count_uses(results, known):
+        uses, order = {}, []
+
+        def visit(e):
+            uses[e] = uses.get(e, 0) + 1
+            if uses[e] == 1:
+                if e not in known and e.op not in ("load", "reduce") and e.type != "int":
+                    for a in e.args:
+                        visit(a)
+                order.append(e)
+        for e in results:
+            visit(e)
+        return {e: uses[e] for e in order if e not in known}
+
+    def loop(self, sums, variable, size, known, variables, depth, loops):
+        """One loop for several sums.
+
+        loops = None: an ordinary loop. "each" or "rows": threads share the work, and
+        `combine` puts their parts together. "simd": the CPU's vector instructions add up
+        many numbers of one sum. "lanes": they work on neighbouring results, as a GPU does.
+        """
+        lanes = loops == "lanes"
+        nest, bodies = nested_loops(sums)
+        parts = {s: self.new_name("sum" if s.value == "sum" else "largest") for s in sums}
+        for s, name in parts.items():
+            start = "0" if s.value == "sum" else "-INFINITY"
+            if lanes:
+                self.write(depth, f"float {name}[LANES];")
+                self.write(depth, f"for (float& part : {name}) part = {start};")
+                parts[s] = f"{name}[lane]"
+            else:
+                self.write(depth, f"float {name} = {start};")
+        if loops in ("each", "rows"):
+            self.lengths.append(size)
+        inside = depth
+        for k, (v, size) in enumerate(nest):
+            i, end = v.value[0], integer(size)
+            header = f"int {i} = 0; {i} < {end}; ++{i}"
+            if k == 0 and loops in ("each", "rows"):
+                me, all = ("group", "groups") if loops == "each" else ("threadIdx.x", "blockDim.x")
+                header = f"int {i} = {me}; {i} < {end}; {i} += {all}"
+            innermost = k == len(nest) - 1 and not lanes
+            if loops == "simd" and innermost and not any(e.op == "reduce" and v in e.free
+                                                         for b in bodies for e in expr.walk(b)):
+                kinds = {s.value for s in sums}
+                if len(kinds) == 1:
+                    sign = "+" if kinds == {"sum"} else "max"
+                    self.write(inside, f"#pragma omp simd reduction({sign}:{', '.join(parts.values())})")
+            self.write(inside, f"for ({header})" + " {" * innermost)
+            inside += 1
+        if lanes:
+            inside = self.lane_loop(inside)
+        # A multiplication can be joined with one addition in a single instruction. That works
+        # best if the parts of a longer sum are added to the total one after the other.
+        parts_of = [added_parts(b) if s.value == "sum" else [b] for s, b in zip(sums, bodies)]
+        texts = iter(self.block([p for part in parts_of for p in part], dict(known),
+                                variables | {v for v, _ in nest}, inside, "simd" if loops == "simd" else None))
+        values = [[next(texts) for _ in part] for part in parts_of]
+        for (s, name), value in zip(parts.items(), values):
+            if s.value == "sum":
+                for part in value:
+                    self.write(inside, f"{name} += {part};")
+            else:
+                self.write(inside, f"{name} = larger({name}, {value[0]});")
+        self.write(inside - 1, "}")
+        for s, name in parts.items():
+            if loops in ("each", "rows"):
+                lanes = "LANES, groups" if loops == "each" else "1, blockDim.x"
+                operation = "Add" if s.value == "sum" else "Larger"
+                self.write(depth, f"{name} = combine<{operation}>({name}, shares, {lanes});")
+            known[s] = name
+
+    def lane_loop(self, depth):
+        """Neighbouring results along the last axis, computed by one vector instruction."""
+        self.write(depth, "#pragma omp simd")
+        self.write(depth, "for (int lane = 0; lane < lanes; ++lane) {")
+        self.write(depth + 1, f"const int {self.lane_variable} = start + lane;")
+        return depth + 1
+
+    def load(self, e):
+        tensor = e.value
+        shape = tensor.shape
+        address = self.layouts[tensor].address(e.args, shape)
+        text = f"{self.names(tensor)}[{integer(address, self.load)}]"
+        return f"widen({text})" if tensor in self.packed and e.type != "word" else text
+
+    def text(self, e, known):
+        """A formula as a C expression."""
+        if e in known: return known[e]
+        if e.op == "float": return number(e.value)
+        if e.op == "bool": return "true" if e.value else "false"
+        if e.op == "load": return self.load(e)
+        if e.op == "negative":                      # a - b < 0 reads better as a < b
+            terms, constant = terms_of(e.args[0])
+            left = expr.linear({p: f for p, f in terms.items() if f > 0}, max(constant, 0))
+            right = expr.linear({p: -f for p, f in terms.items() if f < 0}, max(-constant, 0))
+            return f"{integer(left, self.load)} < {integer(right, self.load)}"
+        if e.op == "reduce":
+            raise AssertionError(f"this sum was not computed: {e}")
+        if e.op == "half":
+            word, which = e.args
+            text = self.text(word, known)
+            if which.op == "int":
+                return f"{('low', 'high')[which.value]}({text})"
+            return f"half({text}, {integer(which, self.load)})"
+        a = [self.text(x, known) for x in e.args]
+        if e.op == "select": return f"({a[0]} ? {a[1]} : {a[2]})"
+        if e.op == "add":
+            for x, y, other in ((e.args[1], a[0], e.args[0]), (e.args[0], a[1], e.args[1])):
+                if x not in known and x.op == "mul" and x.args[1].op == "float" and x.args[1].value == -1:
+                    return f"({y} - {self.text(x.args[0], known)})"
+            return f"({a[0]} + {a[1]})"
+        if e.op == "mul":
+            if e.args[1].op == "float" and e.args[1].value == -1:
+                return f"-{a[0]}"
+            return f"{a[0]} * {a[1]}" if e.args[1].op != "div" else f"{a[0]} * ({a[1]})"
+        if e.op == "div": return f"{a[0]} / {factor(a[1])}"
+        if e.op == "max": return f"larger({without_brackets(a[0])}, {without_brackets(a[1])})"
+        if e.op == "min": return f"smaller({without_brackets(a[0])}, {without_brackets(a[1])})"
+        return f"{e.op}f({', '.join(map(without_brackets, a))})"
+
+
+def in_brackets(text):
+    """Is all of the text inside one pair of brackets, as in (a + b) but not (a) + (b)?"""
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    depth = 0
+    for k, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if depth == 0:
+            return k == len(text) - 1
+
+
+def without_brackets(text):
+    return text[1:-1] if in_brackets(text) else text
+
+
+def factor(text):
+    """Text that can stand after a division sign."""
+    return text if in_brackets(text) or re.fullmatch(r"[\w.]+(\[[^\[\]]*\])?", text) else f"({text})"
+
+
+def open_pairs(e, layouts, done):
+    """Replaces every load from a layout with pairs by the right half of a 32-bit load."""
+    if e not in done:
+        args = tuple(open_pairs(a, layouts, done) for a in e.args)
+        axis = layouts[e.value].pairs if e.op == "load" else None
+        if axis is not None:
+            index = [i // 2 if a == axis else i for a, i in enumerate(args)]
+            done[e] = expr.make("half", (expr.load(e.value, index, "word"), args[axis] % 2))
+        else:
+            done[e] = e if args == e.args else expr.rebuild(e, args)
+    return done[e]
+
+
+def risky(e, done=None):
+    """Could this formula read outside of an array? Then it has to stay behind its condition."""
+    done = {} if done is None else done
+    if e not in done:
+        if e.op == "load":
+            done[e] = not inside(e.args, e.value.shape)
+        else:
+            done[e] = e.op != "select" and any(risky(a, done) for a in e.args)
+    return done[e]
+
+
+def c_type(tensor, layouts, packed):
+    if tensor.type == "int": return "int"
+    if tensor not in packed: return "float"
+    return "uint16_t" if layouts[tensor].pairs is None else "uint32_t"
+
+
+# --- one kernel ----------------------------------------------------------------------------
+
+class KernelCode:
+    """The code of one kernel, and what is needed to start it.
+
+    `jam` is the axis along which a thread computes `width` numbers together, or None. On a GPU
+    the thread then also takes `wide` neighbours along the last axis, so it computes a small
+    tile of results: 4 x 4 of them need only 4 + 4 numbers in every round of the sum.
+    """
+
+    def __init__(self, kernel, layouts, packed, symbols, target, jam=None, width=1):
+        self.kernel, self.target, self.width, self.symbols = kernel, target, width, symbols
+        self.jammed = jam is not None
+        self.names = Names()
+        self.names.of[None] = "out"
+        self.body = Body(layouts, packed, self.names)
+
+        self.space = list(kernel.space)
+        if self.jammed:                             # the jammed axis becomes the outermost loop
+            self.space.insert(0, self.space.pop(jam))
+        value, index = kernel.value, kernel.store_index
+        self.wide = 1
+        if target == "cuda":
+            pairs = {as_int(t.shape[layouts[t].pairs]) for t in {e.value for e in kernel.loads()}
+                     if layouts[t].pairs is not None}
+            value = expr.unroll(value, SHORT, pairs if kernel.kind == "each" else ())
+            last = self.space[-1][1] if len(self.space) > 1 else None
+            if width > 1 and last is not None and last.op == "int" and last.value % width == 0:
+                self.wide = width
+
+        copies = [{}]
+        for axis, count in ((0, width), (len(self.space) - 1, self.wide)):
+            if count > 1:
+                old, size = self.space[axis]
+                first = expr.var(old.value[0], 0, max(largest(size) - count, 0))
+                self.space[axis] = first, size
+                copies = [{**c, old: first + k} for c in copies for k in range(count)]
+        layout = layouts[kernel.buffer]
+        self.values = [open_pairs(expr.substitute(value, c), layouts, {}) for c in copies]
+        self.addresses = [integer(layout.address([expr.substitute(i, c) for i in index], kernel.buffer.shape))
+                          for c in copies]
+        self.variables = frozenset(v for v, _ in self.space) | frozenset(symbols)
+        text = self.cuda() if target == "cuda" else self.cpu()
+
+        # The arrays are known only now, after the body has been written.
+        self.buffers = [t for t in self.names.of if t is not None]
+        parameters = ["float* __restrict__ out"]
+        for t in self.buffers:
+            parameters.append(f"const {c_type(t, layouts, packed)}* __restrict__ {self.names(t)}")
+        if self.jammed:
+            parameters += ["int first", "int steps"]
+        parameters += [f"int {s.value[0]}" for s in symbols]
+        self.text = text.replace("@PARAMETERS@", ", ".join(parameters))
+
+    def store(self, depth, values, condition=""):
+        for address, value in zip(self.addresses, values):
+            self.body.write(depth, f"{condition}out[{address}] = {value};")
+
+    # --- C++: ordinary loops ---
+
+    def cpu(self):
+        body, rows, lanes = self.body, self.kernel.kind == "rows", self.uses_lanes()
+        outer = self.space[:-1] if rows else self.space
+        depth = 1
+        if outer:
+            body.write(1, f"#pragma omp parallel for collapse({len(outer)}) schedule(static)")
+        for k, (v, size) in enumerate(outer):
+            name, end = v.value[0], integer(size)
+            if k == 0 and self.jammed:
+                body.write(depth, f"for (int {name} = first; {name} < first + steps * {self.width}; "
+                                  f"{name} += {self.width})")
+            elif lanes and k == len(outer) - 1:
+                body.write(depth, f"for (int start = 0; start < {end}; start += LANES)")
+            else:
+                body.write(depth, f"for (int {name} = 0; {name} < {end}; ++{name})")
+            depth += 1
+        body.lines[-1:] = [body.lines[-1] + " {"] if outer else []
+        if not outer:
+            body.write(1, "{")
+            depth = 2
+        known = {}
+        if rows:
+            self.write_row(known, depth, "simd", "int {0} = 0; {0} < {1}; ++{0}")
+        elif lanes:
+            last, size = self.space[-1]
+            body.lane_variable = last.value[0]
+            body.write(depth, f"const int lanes = std::min(LANES, {integer(size)} - start);")
+            body.block(body.sums(self.values, known, self.variables), known, self.variables, depth, "lanes")
+            inside = body.lane_loop(depth)
+            self.store(inside, body.block(self.values, known, self.variables, inside, None))
+            body.write(depth, "}")
+        else:
+            self.store(depth, body.block(self.values, known, self.variables, depth, "simd"))
+        body.write(depth - 1, "}")
+        return "static void @NAME@(@PARAMETERS@) {\n" + "\n".join(body.lines) + "\n}\n"
+
+    def uses_lanes(self):
+        """Vector instructions need long loops. A 3x3 window is too short, a row of results is not."""
+        if self.kernel.kind == "rows" or len(self.space) < 1 + self.jammed or largest(self.space[-1][1]) < LANES:
+            return False
+        sums = self.body.sums(self.values, {}, self.variables)
+        nests = [nested_loops([s]) for s in sums]
+        return any(largest(nest[-1][1]) < LANES for nest, _ in nests) and not any(
+            e.op == "reduce" for _, bodies in nests for b in bodies for e in expr.walk(b))
+
+    def write_row(self, known, depth, loops, header):
+        """First the sums that the whole row needs, then the numbers of the row."""
+        body = self.body
+        last, size = self.space[-1]
+        outside = self.variables - {last}
+        shared = body.sums(self.values, known, outside)
+        body.block(shared, known, outside, depth, loops)
+        body.write(depth, f"for ({header.format(last.value[0], integer(size))}) {{")
+        inner = dict(known)
+        self.store(depth + 1, body.block(self.values, inner, self.variables, depth + 1,
+                                         "simd" if loops == "simd" else None))
+        body.write(depth, "}")
+
+    # --- CUDA: threads instead of loops ---
+
+    def cuda(self):
+        body = self.body
+        self.shares = self.kernel.kind == "rows" or bool(body.sums(self.values, {}, self.variables))
+        if self.kernel.kind == "rows":
+            more = []
+            self.decode("blockIdx.x", self.space[:-1])
+            self.write_row({}, 1, "rows", "int {0} = threadIdx.x; {0} < {1}; {0} += blockDim.x")
+        elif self.shares:
+            more = ["int columns", "int others", "int groups"]
+            body.write(1, "const Place place = find_place(columns, others, groups);")
+            body.write(1, "const int group = place.group;")
+            self.decode("place.other", self.space[:-1])
+            if self.space:
+                last, scale = self.space[-1][0].value[0], f" * {self.wide}" * (self.wide > 1)
+                body.write(1, f"const int {last} = place.column{scale};")
+            values = body.block(self.values, {}, self.variables, 1, "each")
+            body.write(1, "if (group == 0 && place.exists) {")
+            self.store(2, values)
+            body.write(1, "}")
+        else:
+            more = ["int count"]
+            body.write(1, "const int index = blockIdx.x * blockDim.x + threadIdx.x;")
+            body.write(1, "if (index >= count) return;")
+            self.decode("index", self.space)
+            self.store(1, body.block(self.values, {}, self.variables, 1, None))
+        lines = ["    __shared__ float shares[MAX_THREADS];"] * self.shares + body.lines
+        return f"__global__ void @NAME@({', '.join(['@PARAMETERS@', *more])}) {{\n" + "\n".join(lines) + "\n}\n"
+
+    def counts(self, steps):
+        """How many different positions the threads have to visit along every axis."""
+        counts = [brackets(integer(s)) for _, s in self.space]
+        if self.jammed:
+            counts[0] = brackets(steps)
+        if self.wide > 1:
+            counts[-1] = str(self.space[-1][1].value // self.wide)
+        return counts
+
+    def decode(self, index, space):
+        """Turns the number of a thread or block into one position per axis."""
+        rest = index
+        counts = self.counts("steps")
+        for k, (v, _) in reversed(list(enumerate(space))):
+            value = rest if k == 0 else f"{rest} % {counts[k]}"
+            if k == 0 and self.jammed:
+                value = f"first + {brackets(rest)}" + f" * {self.width}" * (self.width > 1)
+            elif k == len(self.space) - 1 and self.wide > 1:
+                value = f"{value} * {self.wide}"
+            self.body.write(1, f"const int {v.value[0]} = {value};")
+            rest = f"{rest} / {counts[k]}"
+
+    # --- starting it ---
+
+    def start(self, step, name, pointers, first=None, steps=None):
+        """The code that runs this kernel once."""
+        arguments = [*pointers]
+        if self.jammed:
+            arguments += [first, steps]
+        arguments += [s.value[0] for s in self.symbols]
+        if self.target == "cpu":
+            return [f"{{ Timer timer({step}); {name}({', '.join(arguments)}); }}"]
+
+        counts = self.counts(steps)
+        others = " * ".join(counts[:-1]) or "1"
+        if self.kernel.kind == "rows":
+            before, blocks, threads = "", others, f"row_threads({counts[-1]})"
+        elif self.shares:
+            length = max(largest(s) for s in self.body.lengths)
+            before = (f"const int columns = {counts[-1] if counts else 1}, others = {others}, "
+                      f"groups = groups_for(columns * others, {length}); ")
+            blocks, threads = "blocks_with_sums(columns, others, groups)", "threads_with_sums(others, groups)"
+            arguments += ["columns", "others", "groups"]
+        else:
+            before = f"const int count = {' * '.join(counts) or '1'}; "
+            blocks, threads = "blocks_for(count, SIMPLE_THREADS)", "SIMPLE_THREADS"
+            arguments.append("count")
+        return [f"{{ {before}const int blocks = {blocks}, threads = {threads}; Timer timer({step});",
+                f"  if (blocks > 0) {name}<<<blocks, threads>>>({', '.join(arguments)}); }}"]
+
+
+# --- the whole program ---------------------------------------------------------------------
+
+def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, outputs, target, width):
+    """Returns the source code, the weights and states in the order that it expects."""
+    functions, calls = {}, []
+    weights, states = {}, {}
+
+    def pointer(tensor):
+        kind = c_type(tensor, layouts, packed)
+        if tensor.kind == "weight": place = f"weights[{weights.setdefault(tensor, len(weights))}]"
+        elif tensor.kind == "state": place = f"states[{states.setdefault(tensor, len(states))}]"
+        elif tensor.kind == "input": place = f"inputs[{inputs.index(tensor)}]"
+        elif tensor in outputs: place = f"outputs[{outputs.index(tensor)}]"
+        else: place = f"arena + {places[tensor]}"
+        return f"({kind}*)({place})"
+
+    def add(step, kernel, first=None, steps=None, **options):
+        code = KernelCode(kernel, layouts, packed, symbols, target, **options)
+        if code.text not in functions:              # equal layers share their kernels
+            label = kernel_label(kernel) + (f"_x{code.width * code.wide}" if code.width > 1 else "")
+            names = set(functions.values())
+            name = next(n for n in (label, *(f"{label}_{k}" for k in range(2, 9999))) if n not in names)
+            functions[code.text] = name
+        name = functions[code.text]
+        pointers = [pointer(kernel.buffer), *map(pointer, code.buffers)]
+        calls.extend(code.start(step, name, pointers, first, steps))
+        kernel.name = kernel.name or name
+
+    for step, (kernel, jam) in enumerate(zip(kernels, jams)):
+        calls.append(f"// {step}: {kernel.root}")
+        if jam is None:
+            add(step, kernel)
+            continue
+        size = kernel.space[jam][1]
+        text = brackets(integer(size))
+        fixed = size.value if size.op == "int" else None
+        add(step, kernel, "0", f"{text} / {width}", jam=jam, width=width)
+        if fixed is None or fixed % width:          # what is left after the last full group
+            add(step, kernel, f"{text} / {width} * {width}", f"{text} % {width}", jam=jam, width=1)
+
+    def bytes_of(tensor):
+        sizes = [brackets(integer(s)) for s in tensor.shape] or ["1"]
+        return " * ".join([str(2 if tensor in packed else 4), *(f"size_t({s})" for s in sizes)])
+
+    def table(name, tensors):
+        return f"    {name} = {{{', '.join(map(bytes_of, tensors))}}};"
+    parameters = "".join(f"    const int {s.value[0]} = symbols[{k}];\n" for k, s in enumerate(symbols))
+    source = [f'// Written by the compiler. {len(kernels)} kernels per run.', f'#include "{target}.h"', ""]
+    source += [text.replace("@NAME@", name) for text, name in functions.items()]
+    source += ["void Program::run(const int* symbols) {",
+               parameters + "    " + "\n    ".join(calls), "}", "",
+               "void Program::sizes(const int* symbols) {", parameters.rstrip("\n"),
+               table("input_bytes", inputs), table("output_bytes", outputs), "}", "",
+               "void Program::describe() {",
+               table("weight_bytes", weights), table("state_bytes", states),
+               f"    arena_bytes = {max(memory, 256)};",
+               f"    input_count = {len(inputs)}, output_count = {len(outputs)};", "}", ""]
+    return "\n".join(source), list(weights), list(states)
+
+
+def kernel_label(kernel):
+    """A readable name, made from the operations that were fused."""
+    marked = [t.operation for t in reversed([kernel.root, *kernel.members]) if t.operation]
+    if kernel.root.kind == "write":
+        marked.append("write_" + re.sub(r"\W|\d", "", kernel.root.name.split(".")[-1]))
+    words = [w for k, w in enumerate(marked) if k == 0 or marked[k - 1] != w]
+    if len(words) > 4:
+        words = [*words[:2], "etc", words[-1]]
+    label = "_".join(words or [kernel.root.kind if kernel.root.kind != "view" else "copy"])
+    return label + "_kernel" * (label in ("exp", "sqrt", "tanh", "erf", "sum", "max", "div"))
