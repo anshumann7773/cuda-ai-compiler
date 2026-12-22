@@ -33,6 +33,19 @@ def test_language_model(target, options):
             np.testing.assert_allclose(scores, expected["logits"][last], atol=1e-4)
 
 
+@pytest.mark.parametrize("target", TARGETS)
+def test_language_model_in_8_bits(target):
+    """Rounding changes the scores a little. All versions have to agree on the new ones."""
+    tokens = np.load(HERE / "llm" / "expected.npz")["tokens"].tolist()
+    expected = LanguageModel(HERE / "llm", "cpu", PLAIN, 64, 16, int8=True).forward(tokens[:16])
+    model = LanguageModel(HERE / "llm", target, max_tokens=64, max_new=16, int8=True)
+    for token in tokens[:16]:
+        scores = model.forward([token])
+    np.testing.assert_allclose(scores, expected, atol=1e-4)
+    model.reset()
+    np.testing.assert_allclose(model.forward(tokens[:16]), expected, atol=1e-4)
+
+
 @pytest.mark.parametrize("options", [c.Options(), PLAIN], ids=["optimised", "plain"])
 @pytest.mark.parametrize("target", TARGETS)
 def test_flow_network(target, options):

@@ -102,6 +102,7 @@ class Body:
         self.count = 0
         self.lane_variable = None
         self.neighbours = False         # load several numbers with one instruction?
+        self.used_in_sums = set()       # sums that other sums need, as the maximum in softmax
         self.lengths = []               # how long the sums are that a group of threads can share
 
     def write(self, depth, text):
@@ -191,9 +192,9 @@ class Body:
     def loop(self, sums, variable, size, known, variables, depth, loops):
         """One loop for several sums.
 
-        loops = None: an ordinary loop. "each" or "rows": threads share the work, and
-        `combine` puts their parts together. "simd": the CPU's vector instructions add up
-        many numbers of one sum. "lanes": they work on neighbouring results, as a GPU does.
+        loops = None: an ordinary loop. "each" or "rows": threads share the work and combine
+        their parts afterwards. "simd": the CPU's vector instructions add up many numbers of
+        one sum. "lanes": they work on neighbouring results, as a GPU does.
         """
         lanes = loops == "lanes"
         nest, bodies = nested_loops(sums)
@@ -240,10 +241,12 @@ class Body:
                 self.write(inside, f"{name} = larger({name}, {value[0]});")
         self.write(inside - 1, "}")
         for s, name in parts.items():
-            if loops in ("each", "rows"):
-                lanes = "LANES, groups" if loops == "each" else "1, team.threads"
-                operation = "Add" if s.value == "sum" else "Larger"
-                self.write(depth, f"{name} = combine<{operation}>({name}, team, {lanes});")
+            operation = "Add" if s.value == "sum" else "Larger"
+            if loops == "rows":
+                self.write(depth, f"{name} = combine_row<{operation}>({name}, team);")
+            elif loops == "each":
+                everyone = "true" if s in self.used_in_sums else "false"
+                self.write(depth, f"{name} = combine_columns<{operation}>({name}, team, groups, {everyone});")
             known[s] = name
 
     def lane_loop(self, depth):
@@ -273,12 +276,12 @@ class Body:
             return f"{integer(left, self.load)} < {integer(right, self.load)}"
         if e.op == "reduce":
             raise AssertionError(f"this sum was not computed: {e}")
-        if e.op == "half":
+        if e.op == "part":
             word, which = e.args
             text = self.text(word, known)
-            if which.op == "int":
+            if e.value == 2 and which.op == "int":
                 return f"{('low', 'high')[which.value]}({text})"
-            return f"half({text}, {integer(which, self.load)})"
+            return f"{'half' if e.value == 2 else 'quarter'}({text}, {integer(which, self.load)})"
         a = [self.text(x, known) for x in e.args]
         if e.op == "select": return f"({a[0]} ? {a[1]} : {a[2]})"
         if e.op == "add":
@@ -316,14 +319,15 @@ def factor(text):
     return text if in_brackets(text) or re.fullmatch(r"[\w.]+(\[[^\[\]]*\])?", text) else f"({text})"
 
 
-def open_pairs(e, layouts, done):
-    """Replaces every load from a layout with pairs by the right half of a 32-bit load."""
+def open_words(e, layouts, done):
+    """Replaces every load from a layout with shared words by the right part of a 32-bit load."""
     if e not in done:
-        args = tuple(open_pairs(a, layouts, done) for a in e.args)
-        axis = layouts[e.value].pairs if e.op == "load" else None
+        args = tuple(open_words(a, layouts, done) for a in e.args)
+        axis = layouts[e.value].shared if e.op == "load" else None
         if axis is not None:
-            index = [i // 2 if a == axis else i for a, i in enumerate(args)]
-            done[e] = expr.make("half", (expr.load(e.value, index, "word"), args[axis] % 2))
+            count = layouts[e.value].per_word
+            index = [i // count if a == axis else i for a, i in enumerate(args)]
+            done[e] = expr.make("part", (expr.load(e.value, index, "word"), args[axis] % count), count)
         else:
             done[e] = e if args == e.args else expr.rebuild(e, args)
     return done[e]
@@ -366,7 +370,8 @@ def count_loads(value, places):
 def c_type(tensor, layouts, packed):
     if tensor.type == "int": return "int"
     if tensor not in packed: return "float"
-    return "uint16_t" if layouts[tensor].pairs is None else "uint32_t"
+    if layouts[tensor].shared is not None: return "uint32_t"
+    return "uint16_t" if packed[tensor].itemsize == 2 else "int8_t"
 
 
 # --- one kernel ----------------------------------------------------------------------------
@@ -392,9 +397,12 @@ class KernelCode:
         value, index = kernel.value, kernel.store_index
         self.wide = self.scale = 1
         if target == "cuda":
-            pairs = {as_int(t.shape[layouts[t].pairs]) for t in {e.value for e in kernel.loads()}
-                     if layouts[t].pairs is not None}
-            value = expr.unroll(value, SHORT, pairs if kernel.kind == "each" else None)
+            groups = {}                             # so that a round uses all parts of a word
+            for layout, shape in ((layouts[e.value], e.value.shape) for e in kernel.loads()):
+                if layout.shared is not None:
+                    size = as_int(shape[layout.shared])
+                    groups[size] = max(layout.per_word, groups.get(size, 1))
+            value = expr.unroll(value, SHORT, groups if kernel.kind == "each" else None)
             self.body.neighbours = True
             last = self.space[-1][1] if len(self.space) > 1 else None
             if width > 1 and last is not None and last.op == "int" and last.value % width == 0:
@@ -419,7 +427,10 @@ class KernelCode:
             self.space[-1] = first, size
             copies = [{**c, **p} for c in copies for p in places]
         layout = layouts[kernel.buffer]
-        self.values = [open_pairs(expr.substitute(value, c), layouts, {}) for c in copies]
+        self.values = [open_words(expr.substitute(value, c), layouts, {}) for c in copies]
+        self.body.used_in_sums = {
+            e for value in self.values for s in expr.walk(value) if s.op == "reduce"
+            for e in expr.walk(s.args[1]) if e.op == "reduce"}
         self.addresses = [integer(layout.address([expr.substitute(i, c) for i in index], kernel.buffer.shape))
                           for c in copies]
         self.variables = frozenset(v for v, _ in self.space) | frozenset(symbols)
@@ -589,7 +600,7 @@ class KernelCode:
             blocks, threads = "blocks_for(count, SIMPLE_THREADS)", "SIMPLE_THREADS"
             arguments.append("count")
         if stage:
-            return [f"{{ {before}for (Teams t({blocks}, {threads}, shares); t.more(); t.next())",
+            return [f"{{ {before}for (Teams t({blocks}, {threads}, shares, taken); t.more(); t.next())",
                     f"    {name}_stage({', '.join(['t.team', *arguments])}); }}"]
         return [f"{{ {before}const int blocks = {blocks}, threads = {threads}; Timer timer({step});",
                 f"  if (blocks > 0) {name}<<<blocks, threads>>>({', '.join(arguments)}); }}"]
@@ -676,11 +687,15 @@ def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, ou
 
 def bytes_of(tensor, packed):
     sizes = [brackets(integer(s)) for s in tensor.shape] or ["1"]
-    return " * ".join([str(2 if tensor in packed else 4), *(f"size_t({s})" for s in sizes)])
+    return " * ".join([str(bytes_per_number(tensor, packed)), *(f"size_t({s})" for s in sizes)])
 
 
 def size_in_bytes(tensor, packed):
-    return (2 if tensor in packed else 4) * tensor.largest_size()
+    return bytes_per_number(tensor, packed) * tensor.largest_size()
+
+
+def bytes_per_number(tensor, packed):
+    return packed[tensor].itemsize if tensor in packed else 4
 
 
 def round_up(size, unit=256):
@@ -715,7 +730,7 @@ def all_kernels(symbols, inputs, outputs, calls):
                       f"__global__ __launch_bounds__(STAGE_THREADS) void all_kernels({', '.join(parameters)}) {{",
                       "    __shared__ float shares[STAGE_THREADS];",
                       "    const int room = gridDim.x * blockDim.x;",
-                      "    int goal = 0;",
+                      "    int goal = 0, taken = 0;",
                       "    " + "\n    ".join(calls), "}", ""])
 
 

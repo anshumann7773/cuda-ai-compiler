@@ -33,6 +33,10 @@ __device__ inline float low(uint32_t word) { return __uint_as_float(word << 16);
 __device__ inline float high(uint32_t word) { return __uint_as_float(word & 0xFFFF0000u); }
 __device__ inline float half(uint32_t word, int which) { return which ? high(word) : low(word); }
 
+// Whole numbers from -127 to 127 need 8 bits, so four of them share a word.
+__device__ inline float widen(int8_t number) { return number; }
+__device__ inline float quarter(uint32_t word, int which) { return int8_t(word >> 8 * which); }
+
 // The threads that run a kernel together. If the kernel is started on its own, they are a
 // block. If it is a stage of a larger kernel, a block can hold several teams.
 struct Team {
@@ -75,28 +79,50 @@ __device__ inline Place find_place(const Team& team, int columns, int others, in
             groups == 1 ? 0 : warp, exists};
 }
 
-struct Add { __device__ static float of(float a, float b) { return a + b; } };
-struct Larger { __device__ static float of(float a, float b) { return larger(a, b); } };
+struct Add {
+    __device__ static float of(float a, float b) { return a + b; }
+    __device__ static float nothing() { return 0; }
+};
+struct Larger {
+    __device__ static float of(float a, float b) { return larger(a, b); }
+    __device__ static float nothing() { return -INFINITY; }
+};
 
-// The threads of a team have each added up a part of a sum. Puts the parts together and
-// gives every thread the total. With lanes = 32 there are 32 separate sums: thread 0 works
-// with threads 32, 64, ..., thread 1 with 33, 65, ... and so on.
-//
-// In every round, the first half of the threads takes over the parts of the second half:
-//     8 parts -> 4 -> 2 -> 1
+// Combines one number of each of the 32 threads that move together. They can swap numbers
+// directly: first with the thread 16 places away, then 8, 4, 2 and 1.
 template <class Operation>
-__device__ inline float combine(float part, const Team& team, int lanes, int groups) {
-    const int me = team.me;
-    float* shares = team.shares;
-    if (groups == 1) return part;
+__device__ inline float combine_warp(float part) {
+    for (int distance = LANES / 2; distance > 0; distance /= 2)
+        part = Operation::of(part, __shfl_xor_sync(0xFFFFFFFFu, part, distance));
+    return part;
+}
+
+// All threads of a team have added up a part of the same sum. Gives every thread the total.
+template <class Operation>
+__device__ inline float combine_row(float part, const Team& team) {
+    part = combine_warp<Operation>(part);
+    const int warps = team.threads / LANES, lane = team.me % LANES;
+    if (warps == 1) return part;
     __syncthreads();                    // somebody may still be reading the previous total
-    shares[me] = part;
-    for (int half = team.threads / 2; half >= lanes; half /= 2) {
-        __syncthreads();                // wait until the other half is written
-        if (me < half) shares[me] = Operation::of(shares[me], shares[me + half]);
-    }
+    if (lane == 0) team.shares[team.me / LANES] = part;
     __syncthreads();
-    return shares[me % lanes];
+    // Each thread fetches the number of one warp.
+    return combine_warp<Operation>(lane < warps ? team.shares[lane] : Operation::nothing());
+}
+
+// 32 separate sums: thread 0 works with threads 32, 64, ..., thread 1 with 33, 65, ...
+// Only the first group gets the totals, unless `everyone` needs them.
+template <class Operation>
+__device__ inline float combine_columns(float part, const Team& team, int groups, bool everyone) {
+    if (groups == 1) return part;
+    __syncthreads();                    // somebody may still be reading the previous totals
+    team.shares[team.me] = part;
+    __syncthreads();
+    if (team.me >= LANES && !everyone) return part;
+    const int lane = team.me % LANES;
+    float total = team.shares[lane];
+    for (int k = 1; k < groups; ++k) total = Operation::of(total, team.shares[lane + k * LANES]);
+    return total;
 }
 
 __host__ __device__ inline int blocks_for(int items, int per_block) {
@@ -123,7 +149,7 @@ __host__ __device__ inline int blocks_with_sums(int columns, int others, int gro
     return blocks_for(columns, LANES) * blocks_for(others, rows);
 }
 
-// Threads that share a row: a power of two, because of the halving in `combine`.
+// Threads that share a row.
 __host__ __device__ inline int row_threads(int length, int most = MAX_THREADS) {
     int threads = 32;
     while (threads < most && 2 * threads <= length) threads *= 2;
@@ -137,13 +163,17 @@ __host__ __device__ inline int row_threads(int length, int most = MAX_THREADS) {
 // of them as stages. One block per processor of the GPU stays until the end.
 
 // Deals the work of a stage out to the blocks:
-//     for (Teams t(teams, threads, shares); t.more(); t.next()) stage(t.team, ...);
+//     for (Teams t(teams, threads, shares, taken); t.more(); t.next()) stage(t.team, ...);
+// Each stage starts at the block after the last one of the stage before (`taken`), so that
+// small stages which run at the same time use different processors.
 // All threads of a block take the same number of rounds, because stages use __syncthreads().
 struct Teams {
     Team team;
     int first, count, mine, per_block;
 
-    __device__ Teams(int count, int threads, float* shares) : first(blockIdx.x), count(count) {
+    __device__ Teams(int count, int threads, float* shares, int& taken) : count(count) {
+        first = (blockIdx.x + gridDim.x - taken) % gridDim.x;
+        taken = (taken + count) % gridDim.x;
         per_block = blockDim.x / threads;
         mine = threadIdx.x / threads;
         team = {0, threads, int(threadIdx.x) % threads, shares + mine * threads};

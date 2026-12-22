@@ -20,8 +20,11 @@ def rotate(x, cos, sin):
     return c.concat([a * cos - b * sin, b * cos + a * sin], -1)
 
 
-def build(folder, max_tokens=512, max_new=256):
-    """Returns the scores for the next token as a tensor, and the configuration."""
+def build(folder, max_tokens=512, max_new=256, int8=False):
+    """Returns the scores for the next token as a tensor, and the configuration.
+
+    int8: round the tables of all matrix products to 8 bits per number
+    """
     config, tables = load_config(folder), load_weights(folder)
     dim, heads, kv_heads, head_dim = config.dim, config.heads, config.kv_heads, config.head_dim
     sharing = heads // kv_heads
@@ -34,7 +37,8 @@ def build(folder, max_tokens=512, max_new=256):
         return c.weight(tables[name + ".weight"], name)
 
     def linear(x, name):
-        return x @ table(name).transpose(0, 1)
+        weights = c.quantized(tables[name + ".weight"], name) if int8 else table(name)
+        return x @ weights.transpose(0, 1)
 
     speeds = config.rope_theta ** (-np.arange(0, head_dim, 2) / head_dim)
     angles = np.outer(np.arange(max_tokens), speeds)
@@ -81,8 +85,8 @@ def build(folder, max_tokens=512, max_new=256):
 
 
 class LanguageModel:
-    def __init__(self, folder, target="cpu", options=c.Options(), max_tokens=512, max_new=256):
-        scores, self.config = build(folder, max_tokens, max_new)
+    def __init__(self, folder, target="cpu", options=c.Options(), max_tokens=512, max_new=256, int8=False):
+        scores, self.config = build(folder, max_tokens, max_new, int8)
         self.program = c.compile([scores], target, options)
         self.max_tokens, self.max_new = max_tokens, max_new
         self.length = 0

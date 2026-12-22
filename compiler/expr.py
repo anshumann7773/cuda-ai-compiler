@@ -13,6 +13,7 @@ import functools
 import math
 
 _table = {}
+ROUNDS = 4          # of a sum of products that a GPU thread computes at once
 
 
 class Expr:
@@ -273,19 +274,44 @@ def split_sums(e, done=None):
     return result
 
 
-def unroll(e, short, pairs, done=None):
+def pull_out(e, done=None):
+    """Moves factors that are the same in every round out of a sum:
+
+        sum of x[i] * (w[r, i] * scale[r])  =  scale[r] * sum of x[i] * w[r, i]
+    """
+    done = {} if done is None else done
+    if e in done or not e.args:
+        return done.get(e, e)
+    args = tuple(pull_out(a, done) for a in e.args)
+    result = e if args == e.args else rebuild(e, args)
+    if result.op == "reduce" and result.value == "sum":
+        variable, body, size = result.args
+        factors = factors_of(body)
+        same = [f for f in factors if variable not in f.free]
+        if same and len(same) < len(factors):
+            rest = functools.reduce(multiply, (f for f in factors if variable in f.free))
+            result = functools.reduce(multiply, same, reduce("sum", variable, size, rest))
+    done[e] = result
+    return result
+
+
+def factors_of(e):
+    return [f for a in e.args for f in factors_of(a)] if e.op == "mul" else [e]
+
+
+def unroll(e, short, groups, done=None):
     """Writes out loops, so that work which rounds have in common is found.
 
     short   loops with at most this many rounds disappear completely
-    pairs   outermost loops over these sizes take two rounds at once
+    groups  {size: rounds}: outermost loops over these sizes take several rounds at once
 
-    With `pairs`, a loop over simple products even takes four rounds at once. The numbers that
+    With `groups`, a loop over simple products even takes ROUNDS at once. The numbers that
     it needs are often neighbours in memory, so one instruction can load several of them.
     """
     done = {} if done is None else done
     if e in done or not e.args:
         return done.get(e, e)
-    args = tuple(unroll(a, short, pairs, done) for a in e.args)
+    args = tuple(unroll(a, short, groups, done) for a in e.args)
     result = e if args == e.args else rebuild(e, args)
     if result.op == "reduce" and result.args[2].op == "int":
         variable, body, size = result.args
@@ -294,9 +320,9 @@ def unroll(e, short, pairs, done=None):
             result = substitute(body, {variable: wrap(0, "int")})
             for k in range(1, size.value):
                 result = join(result, substitute(body, {variable: wrap(k, "int")}))
-        elif pairs is not None and variable.value[0] == "i0":
-            simple = body.op == "mul" and size.value % 4 == 0 and size.value >= 16
-            step = 4 if simple else 2 if size.value in pairs and size.value % 2 == 0 else 1
+        elif groups is not None and variable.value[0] == "i0":
+            simple = body.op == "mul" and size.value % ROUNDS == 0 and size.value >= 4 * ROUNDS
+            step = ROUNDS if simple else groups.get(size.value, 1)
             if step > 1:
                 loop = var("i0", 0, size.value // step - 1)
                 rounds = [substitute(body, {variable: loop * step + k}) for k in range(step)]
@@ -328,7 +354,7 @@ def show(e):
         return f"({show(e.args[0])}){'/' if e.op == 'div' else '%'}{e.value}"
     if e.op == "negative": return f"{show(e.args[0])} < 0"
     if e.op == "load": return f"{e.value.name}[{', '.join(map(show, e.args))}]"
-    if e.op == "half": return f"half{e.args[1]}({show(e.args[0])})"
+    if e.op == "part": return f"part {e.args[1]} of {show(e.args[0])}"
     if e.op == "reduce": return f"{e.value}({show(e.args[0])} < {show(e.args[2])}: {show(e.args[1])})"
     if e.op in ("add", "mul"):
         return f"({show(e.args[0])} {'+' if e.op == 'add' else '*'} {show(e.args[1])})"

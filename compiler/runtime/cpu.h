@@ -19,6 +19,8 @@ inline float widen(uint16_t half) {
     return x;
 }
 
+inline float widen(int8_t number) { return number; }
+
 inline void Timer::finish() {}
 
 inline void* allocate(size_t bytes) {

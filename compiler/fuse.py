@@ -112,7 +112,7 @@ class Fusion:
         self.kernels.reverse()
         stored = {k.root for k in self.kernels}
         for kernel in self.kernels:
-            kernel.value = expr.split_sums(lower(kernel, stored))
+            kernel.value = expr.pull_out(expr.split_sums(lower(kernel, stored)))
         return self.kernels
 
     def start_kernel(self, tensor):

@@ -92,7 +92,11 @@ class RandomNetwork:
     def matmul(self):
         t, a = self.pick(lambda a: a.ndim >= 2)
         numbers = self.numbers([a.shape[-1], int(self.random.integers(1, 40))])
-        self.keep(t @ c.weight(numbers) * 0.3, a @ numbers * 0.3)
+        weight = c.weight(numbers)
+        if self.random.random() < 0.5:          # 8 bits per number
+            weight = c.quantized(numbers.T).transpose(0, 1)
+            numbers = rounded(numbers.T).T
+        self.keep(t @ weight * 0.3, a @ numbers * 0.3)
 
     def shape(self):
         t, a = self.pick(lambda a: a.ndim)
@@ -136,6 +140,12 @@ class RandomNetwork:
         slices = np.lib.stride_tricks.sliding_window_view(a, 3, axis=-1)
         kernel = self.numbers([3])
         self.keep((t.windows(-1, 3) * c.weight(kernel)).sum(-1), (slices * kernel).sum(-1))
+
+
+def rounded(rows):
+    """What `quantized` makes of these numbers."""
+    scale = np.abs(rows).max(-1, keepdims=True) / 127
+    return np.round(rows / scale) * scale
 
 
 def random_options(random):

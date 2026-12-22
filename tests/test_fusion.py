@@ -84,6 +84,16 @@ def test_weights_are_packed_only_without_loss():
     assert "uint16_t" not in c.compile([x + c.weight(other)]).source
 
 
+def test_scales_of_8_bit_weights_leave_the_sum():
+    w = c.quantized(np.random.default_rng(0).normal(size=(32, 64)), "w")
+    for target in "cpu", "fake":
+        program = c.compile([x @ w.transpose(0, 1)], target)
+        assert len(program.kernels) == 1
+        added = [line for line in program.source.splitlines() if "+=" in line and "sum" in line]
+        assert added and not any("scale" in line for line in added)
+    assert "quarter(" in program.source         # four weights with one load
+
+
 def test_temporary_memory_is_reused():
     y = x
     for _ in range(10):

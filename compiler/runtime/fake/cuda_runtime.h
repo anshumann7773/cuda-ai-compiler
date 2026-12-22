@@ -99,6 +99,17 @@ void launch(dim3 grid, dim3 block, Kernel kernel, Args... args) {
 
 inline void __syncthreads() { swapcontext(&fake::current->context, &fake::scheduler); }
 
+// Swaps numbers between the 32 threads that move together. Here, all threads of the block
+// have to call it at the same place.
+inline float __shfl_xor_sync(unsigned, float mine, unsigned distance) {
+    static thread_local float slots[1024];
+    slots[threadIdx.x] = mine;
+    __syncthreads();
+    mine = slots[threadIdx.x ^ distance];
+    __syncthreads();
+    return mine;
+}
+
 inline void __threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 inline int atomicAdd(int* p, int x) { return __atomic_fetch_add(p, x, __ATOMIC_SEQ_CST); }
 

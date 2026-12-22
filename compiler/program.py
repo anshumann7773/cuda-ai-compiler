@@ -13,7 +13,7 @@ import numpy as np
 
 from compiler.codegen import generate, worth_one_launch
 from compiler.fuse import Fusion, reachable
-from compiler.plan import choose_jam, choose_layouts, choose_pairs, natural, plan_memory, sort_by_levels
+from compiler.plan import choose_jam, choose_layouts, natural, plan_memory, share_words, sort_by_levels
 
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
@@ -26,7 +26,7 @@ class Options:
     fuse: bool = True           # merge operations into one kernel
     layout: bool = True         # choose the order of the numbers in memory
     jam: int = 4                # results that one thread computes together, 1: off
-    pack: bool = True           # store weights in 16 bits where nothing gets lost
+    pack: bool = True           # store weights in 16 or 8 bits where nothing gets lost
     reuse_memory: bool = True   # let temporary tensors share memory
     one_launch: bool = True     # CUDA: start all kernels together when there is little work
 
@@ -67,7 +67,7 @@ class Program:
         packed = {t: p for t in tensors if t.kind == "weight" and options.pack
                   and (p := pack(t.data)) is not None}
         if language == "cuda" and options.layout:
-            choose_pairs(self.kernels, self.layouts, packed)
+            share_words(self.kernels, self.layouts, packed)
         self.source, weights, self.states = generate(
             self.kernels, self.layouts, packed, jams, places, self.memory, self.symbols,
             self.inputs, self.outputs, language, options.jam, levels)
@@ -156,7 +156,13 @@ def size_now(size, values):
 
 
 def pack(data):
-    """The upper 16 bits of every number (bfloat16), if the lower 16 bits are all zero."""
+    """The same numbers in fewer bits, or None if something would get lost.
+
+    8 bits are enough for small whole numbers. 16 bits (bfloat16) are the upper half of a float,
+    and they are enough if the lower half is always zero.
+    """
+    if np.abs(data).max() <= 127 and (data == np.round(data)).all():
+        return data.astype(np.int8)
     bits = np.ascontiguousarray(data).view(np.uint32).reshape(data.shape)
     return None if (bits & 0xFFFF).any() else (bits >> 16).astype(np.uint16)
 

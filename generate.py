@@ -15,6 +15,7 @@ def main():
     parser.add_argument("prompt")
     parser.add_argument("--target", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--model", default="models/SmolLM2-135M-Instruct")
+    parser.add_argument("--int8", action="store_true", help="weights in 8 bits: faster, but rounded")
     parser.add_argument("--tokens", type=int, default=100)
     args = parser.parse_args()
     folder = Path(args.model)
@@ -25,7 +26,7 @@ def main():
     if hasattr(tokenizer, "compile"):           # tokenizers 1.0 and newer
         tokenizer = tokenizer.compile()
     start = time.perf_counter()
-    model = LanguageModel(folder, args.target)
+    model = LanguageModel(folder, args.target, int8=args.int8)
     print(f"[compiled into {len(model.program.kernels)} kernels in {time.perf_counter() - start:.1f} s]\n")
 
     answer, shown = [], ""

@@ -24,23 +24,25 @@ SHORT = 4                           # loops with so few rounds are written out
 class Layout:
     """The axes of a tensor, from the one with the largest steps in memory to the smallest.
 
-    With `pairs`, two 16-bit neighbours along that axis share one 32-bit word.
+    With `shared`, two 16-bit or four 8-bit neighbours along that axis share one 32-bit word.
     """
     order: tuple
-    pairs: int = None
+    shared: int = None
+    per_word: int = 1
 
     def address(self, index, shape):
-        """The number of the word. In a layout with pairs, `index` already counts words."""
-        sizes = [as_int(s) // 2 if a == self.pairs else s for a, s in enumerate(shape)]
+        """The number of the word. With shared words, `index` already counts words."""
+        sizes = [as_int(s) // self.per_word if a == self.shared else s for a, s in enumerate(shape)]
         return flatten([index[a] for a in self.order], [sizes[a] for a in self.order])
 
     def arrange(self, data):
         """Puts the numbers of a weight into this order."""
-        if self.pairs is None:
+        if self.shared is None:
             return np.ascontiguousarray(data.transpose(self.order))
-        first, second = (data.take(range(k, data.shape[self.pairs], 2), self.pairs).astype(np.uint32)
-                         for k in (0, 1))
-        return np.ascontiguousarray((first | second << 16).transpose(self.order))
+        bits = data.view(f"uint{8 * data.itemsize}").astype(np.uint32)
+        words = sum(bits.take(range(k, data.shape[self.shared], self.per_word), self.shared)
+                    << 32 // self.per_word * k for k in range(self.per_word))
+        return np.ascontiguousarray(words.astype(np.uint32).transpose(self.order))
 
 
 def natural(tensor):
@@ -98,20 +100,21 @@ def choose_layouts(kernels, outputs, target, enabled=True):
     return layouts
 
 
-def choose_pairs(kernels, layouts, packed):
-    """Lets a thread load two 16-bit weights with one instruction.
+def share_words(kernels, layouts, packed):
+    """Lets a thread load two 16-bit or four 8-bit weights with one instruction.
 
-    The two have to be needed one after the other, so they are neighbours along the axis over
+    They have to be needed one after the other, so they are neighbours along the axis over
     which the kernel adds up.
     """
     loads = [(kernel.evaluations(load.args), load) for kernel in kernels if kernel.kind == "each"
              for load in kernel.loads() if load.value in packed]
     for _, load in sorted(loads, key=lambda item: item[0]):         # the busiest kernel decides
+        per_word = 4 // packed[load.value].itemsize
         for a, i in enumerate(load.args):
-            if (i.op == "var" and i.value[0] == "i0" and as_int(load.value.shape[a]) % 2 == 0
+            if (i.op == "var" and i.value[0] == "i0" and as_int(load.value.shape[a]) % per_word == 0
                     and i.bounds[1] + 1 == as_int(load.value.shape[a]) > SHORT
                     and layouts[load.value].order[-1] != a):
-                layouts[load.value] = Layout(layouts[load.value].order, a)
+                layouts[load.value] = Layout(layouts[load.value].order, a, per_word)
 
 
 def choose_jam(kernel, layouts, target, width):

@@ -308,6 +308,20 @@ def weight(data, name=None):
     return Tensor("weight", data.shape, name=name, data=data)
 
 
+def quantized(data, name=None):
+    """A weight in 8 bits per number: whole numbers from -127 to 127, and a scale for each row.
+
+    This rounds the weights, so the results change a little. The multiplication by the scale is
+    free: in a matrix product it leaves the sum, see `pull_out` in expr.py. So this is a view.
+    """
+    data = np.asarray(data, np.float32)
+    scale = np.abs(data).max(-1, keepdims=True) / 127
+    scale[scale == 0] = 1
+    numbers, scales = weight(np.round(data / scale), name), weight(scale[..., 0], f"{name}.scale")
+    return Tensor("view", data.shape, [numbers, scales],
+                  lambda at, read: read(numbers, at) * read(scales, at[:-1]))
+
+
 def state(name, *shape):
     """Memory that keeps its numbers between runs. Starts with zeros."""
     return Tensor("state", shape, name=name)
