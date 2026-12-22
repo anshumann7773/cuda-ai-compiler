@@ -1,0 +1,82 @@
+# 2. Which kernels, and where the numbers lie
+
+Putting *all* formulas into each other would give one kernel, and it would be terribly slow. This part is about the decisions in between.
+
+## When fusing is wrong
+
+```python
+y = x @ a @ b
+```
+
+Each number of `y` needs a whole row of `x @ a`. All numbers in a row of `y` need the *same* row. Fused into one kernel, every number of `x @ a` would be computed again for each of them, hundreds of times.
+
+So for every tensor, [fuse.py](../compiler/fuse.py) counts:
+
+```
+repeats = how often the kernels would compute it / how many numbers it has
+```
+
+- **Repeats of at most 1:** fuse it. Nothing is computed twice.
+- **A few repeats of something cheap:** fuse it too, if storing it would not save any memory reads.
+- **Otherwise:** store it. It gets its own kernel.
+
+The compiler goes from the results back to the inputs. When it reaches a tensor, it already knows all kernels that use it.
+
+## Rows that share a sum
+
+Softmax divides every number of a row by the sum of that row. By the rule above, the sum would be computed once per number. But the threads can work together: a block of threads takes one row, each thread adds up its share, and all of them use the total.
+
+The compiler calls such kernels `rows`. It finds out by itself that softmax, RMSNorm and group normalisation fit this form, even with other steps before and after them.
+
+The shares are put together in rounds, as in a tournament: 8 shares become 4, then 2, then 1. Between the rounds, `__syncthreads()` makes everybody wait. The tests fail if any one of these calls is removed.
+
+## Filling the GPU
+
+In a matrix multiply, 32 threads that move together compute 32 neighbours in a row of the result. When a language model writes one token, there are only 576 results, and 576 threads leave most of the GPU idle. So with few results, several groups of threads split the sums. `groups_for` in [cuda.h](../compiler/runtime/cuda.h) decides that when the kernel starts, because only then is the number of tokens known.
+
+With many results, no sum is split. Then a block takes the same columns for up to 8 different rows, because those need the same weights at about the same time. `find_place` gives every thread its results.
+
+There is a limit to this. One token still gives only 576 / 32 = 18 blocks, and a T4 has 40 processors that each work on whole blocks. More groups make the blocks bigger, but they do not give the other processors any work.
+
+## The order of the numbers in memory
+
+32 GPU threads move together, and memory arrives in pieces of up to 128 bytes, or 32 numbers. It is ideal if the 32 threads need 32 neighbours. A CPU core works alone and prefers the numbers of one sum side by side.
+
+In the LLM engine, that was a decision by hand. Here `choose_layouts` in [plan.py](../compiler/plan.py) tries each axis of a tensor as the innermost one and estimates how many pieces of memory all kernels need together. It picks columns for the GPU and rows for the CPU, from the same network.
+
+It also changes something that was missed by hand in the first version: the keys in the KV cache. Neighbouring threads compare one query with *different* tokens, so the compiler puts the same number of all tokens side by side.
+
+## Unroll and jam
+
+```
+y[t, r] = sum over i of x[t, i] * w[r, i]
+```
+
+`w[r, i]` does not depend on `t`. A thread that computes `t`, `t+1`, `t+2` and `t+3` together loads each weight once instead of four times. The compiler looks for the axis that saves the most memory traffic this way. If the length is not a multiple of 4, a second kernel does the rest.
+
+On the GPU, a thread also takes 4 neighbours along the other axis, so it computes a tile of 4 x 4 results. Each round of the sum then does 16 multiplications with only 4 + 4 numbers, where the simple version loads 2 numbers for a single multiplication.
+
+The code generator needs little for this. It writes the formula 16 times, and because equal formulas are one object, every shared number is loaded once.
+
+## Four smaller ones
+
+- **Loops without conditions.** A sum over two joined tensors would check in every round which one it is in. It becomes two loops.
+- **16-bit weights.** The model file has its weights in *bfloat16*, the upper half of a float. The compiler notices that the lower half is always zero and stores 16 bits. The results stay exactly the same.
+- **Two weights per load.** On the GPU, two 16-bit weights that a sum needs one after the other are stored in one 32-bit word, so one instruction loads both.
+- **Shared memory for temporary tensors.** Once the last kernel has read a tensor, its place is free for another one.
+
+## How it is tested
+
+- **Random networks.** `tests/test_random.py` builds networks out of random steps and compares them with NumPy, with random optimisations switched off. This found a real bug: a network whose result was directly one of its inputs returned garbage.
+- **Real networks** are compared with PyTorch.
+- **CUDA without a GPU.** The kernels also run on the CPU through a [small stand-in](../compiler/runtime/fake/cuda_runtime.h), with all threads in both orders. If threads do not wait for each other correctly, the results usually differ.
+- **Which kernels come out** is tested too. A compiler can be right and still have lost an optimisation.
+
+## Test yourself
+
+1. Why does `x @ a @ b` need two kernels, but `(x @ a).relu()` only one?
+2. Softmax needs the largest number of a row, then a sum, then a division. Why can one kernel do it all?
+3. Why does the GPU want the weights by columns and the CPU by rows?
+4. What does unroll and jam save, and what limits how far you can take it?
+5. Two temporary tensors share memory. What would go wrong if the compiler got the last use of one of them wrong?
+6. Where can this cost estimate be wrong? What would you measure to improve it?

@@ -1,0 +1,64 @@
+{
+  "device": "Tesla T4",
+  "runs": 3,
+  "flow": {
+    "one kernel per operation": {
+      "kernels": 128,
+      "memory_mb": 2.62,
+      "ms": 3.09
+    },
+    "+ fusion": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 2.914
+    },
+    "+ memory layout": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 2.856
+    },
+    "+ unroll and jam": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 1.94
+    },
+    "+ 16-bit weights": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 1.917
+    },
+    "PyTorch": {
+      "ms": 4.388
+    },
+    "PyTorch with torch.compile": {
+      "ms": 4.025
+    }
+  },
+  "llm": {
+    "one kernel per operation": {
+      "kernels": 1298,
+      "reading": 271.3,
+      "writing": 102.4
+    },
+    "+ fusion": {
+      "kernels": 392,
+      "reading": 274.4,
+      "writing": 125.4
+    },
+    "+ memory layout": {
+      "kernels": 392,
+      "reading": 2521.5,
+      "writing": 217.1
+    },
+    "+ unroll and jam": {
+      "kernels": 392,
+      "reading": 5079.5,
+      "writing": 220.3
+    },
+    "+ 16-bit weights": {
+      "kernels": 392,
+      "reading": 7705.1,
+      "writing": 311.9
+    }
+  }
+}

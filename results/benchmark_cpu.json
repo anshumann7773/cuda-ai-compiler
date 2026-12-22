@@ -1,0 +1,64 @@
+{
+  "device": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "runs": 2,
+  "flow": {
+    "one kernel per operation": {
+      "kernels": 128,
+      "memory_mb": 2.62,
+      "ms": 39.98
+    },
+    "+ fusion": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 38.671
+    },
+    "+ memory layout": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 39.258
+    },
+    "+ unroll and jam": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 41.172
+    },
+    "+ 16-bit weights": {
+      "kernels": 39,
+      "memory_mb": 2.62,
+      "ms": 41.527
+    },
+    "PyTorch": {
+      "ms": 9.883
+    },
+    "PyTorch with torch.compile": {
+      "ms": 7.531
+    }
+  },
+  "llm": {
+    "one kernel per operation": {
+      "kernels": 1298,
+      "reading": 163.4,
+      "writing": 47.5
+    },
+    "+ fusion": {
+      "kernels": 392,
+      "reading": 168.2,
+      "writing": 56.0
+    },
+    "+ memory layout": {
+      "kernels": 392,
+      "reading": 205.9,
+      "writing": 59.2
+    },
+    "+ unroll and jam": {
+      "kernels": 392,
+      "reading": 440.8,
+      "writing": 62.4
+    },
+    "+ 16-bit weights": {
+      "kernels": 392,
+      "reading": 483.5,
+      "writing": 82.8
+    }
+  }
+}
