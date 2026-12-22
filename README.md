@@ -27,7 +27,7 @@ __global__ void matmul_add_relu(float* out, const float* x_in, const float* w, c
     for (int i0 = group; i0 < 64; i0 += groups) {
         sum1 += x_in[64*a0 + i0] * w[32*i0 + a1];
     }
-    sum1 = combine<Add>(sum1, shares, LANES, groups);
+    sum1 = combine_columns<Add>(sum1, team, groups, false);
     if (group == 0 && place.exists) {
         out[32*a0 + a1] = larger(sum1 + b[a1], 0.0f);
     }
@@ -36,28 +36,32 @@ __global__ void matmul_add_relu(float* out, const float* x_in, const float* w, c
 
 ## Results
 
-Measured on a Tesla T4 in Google Colab, medians of 3 runs. All versions compute the same results.
+Measured on a Tesla T4 in Google Colab, medians of 3 runs.
 
 **SmolLM2-135M**, in tokens per second:
 
 | | reading a prompt | writing |
 |---|---|---|
-| **This compiler** | **10,670** | **389** |
+| **This compiler, 8-bit weights** | **12,246** | **518** |
+| **This compiler, 16-bit weights** | **11,030** | **427** |
 | cuda-llm-engine, first version | 2,209 | 122 |
 | cuda-llm-engine, 16-bit weights | 10,981 | 292 |
 | cuda-llm-engine, 16-bit weights and one launch per token | 11,035 | 417 |
+| cuda-llm-engine, 8-bit weights and one launch per token | 10,778 | 525 |
 | PyTorch, float16 | 6,531 | 26 |
 | PyTorch, float16, `torch.compile` | not measured | 268 |
 
-The numbers come from different Colab sessions. Speeds change by up to about 10% from run to run. With 8-bit weights, which the compiler does not have, cuda-llm-engine writes 525.
+The numbers come from different Colab sessions. Speeds change by up to about 10% from run to run. The newest version of cuda-llm-engine is ahead again when writing: 495 tokens per second with 16 bits and 650 with 8 bits.
+
+With 16 bits, the results are the same as with the original weights. 8 bits round them: on 4,925 tokens of text, the perplexity (lower is better) went from 24.97 to 25.02.
 
 **U-Net of the fluid simulator**, one image, including the copies to and from the GPU:
 
 | | time |
 |---|---|
-| **This compiler** | **1.7 ms** |
-| PyTorch | 4.0 to 4.5 ms, in four sessions |
-| PyTorch with `torch.compile` | 2.9 to 4.0 ms, in four sessions |
+| **This compiler** | **1.6 ms** |
+| PyTorch | 4.0 to 4.5 ms, in five sessions |
+| PyTorch with `torch.compile` | 2.5 to 4.0 ms, in five sessions |
 
 One image is a small job. Larger batches were not measured.
 
@@ -82,7 +86,8 @@ pip install -r requirements.txt
 python -m pytest                                    # about 2 minutes, needs a C++ compiler
 python tools/download_model.py                      # about 270 MB
 python generate.py "What is gravity?"               # on the CPU
-python generate.py "What is gravity?" --target cuda
+python generate.py "What is gravity?" --target cuda --int8
+python tools/check_int8.py                          # what rounding to 8 bits costs, a few minutes
 python benchmark.py --target cuda --profile
 ```
 

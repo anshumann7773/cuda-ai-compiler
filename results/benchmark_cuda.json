@@ -5,70 +5,75 @@
     "one kernel per operation": {
       "kernels": 128,
       "memory_mb": 2.62,
-      "ms": 2.82
+      "ms": 2.834
     },
     "+ fusion": {
       "kernels": 39,
       "memory_mb": 2.62,
-      "ms": 2.66
+      "ms": 2.649
     },
     "+ memory layout": {
       "kernels": 39,
       "memory_mb": 2.62,
-      "ms": 2.66
+      "ms": 2.658
     },
     "+ unroll and jam": {
       "kernels": 39,
       "memory_mb": 2.62,
-      "ms": 1.75
+      "ms": 1.623
     },
     "+ 16-bit weights": {
       "kernels": 39,
       "memory_mb": 2.62,
-      "ms": 1.72
+      "ms": 1.57
     },
     "+ one launch": {
       "kernels": 39,
       "memory_mb": 2.62,
-      "ms": 1.73
+      "ms": 1.565
     },
     "PyTorch": {
-      "ms": 4.49
+      "ms": 4.112
     },
     "PyTorch with torch.compile": {
-      "ms": 3.08
+      "ms": 2.536
     }
   },
   "llm": {
     "one kernel per operation": {
       "kernels": 1298,
-      "reading": 963,
-      "writing": 158.4
+      "reading": 963.5,
+      "writing": 160.2
     },
     "+ fusion": {
       "kernels": 392,
-      "reading": 984,
-      "writing": 211.8
+      "reading": 983.6,
+      "writing": 216.5
     },
     "+ memory layout": {
       "kernels": 392,
-      "reading": 3040,
-      "writing": 258.3
+      "reading": 3037.9,
+      "writing": 255.9
     },
     "+ unroll and jam": {
       "kernels": 392,
-      "reading": 8148,
-      "writing": 248.0
+      "reading": 8217.0,
+      "writing": 259.9
     },
     "+ 16-bit weights": {
       "kernels": 392,
-      "reading": 11475,
-      "writing": 346.3
+      "reading": 11261.4,
+      "writing": 353.3
     },
     "+ one launch": {
       "kernels": 392,
-      "reading": 10670,
-      "writing": 388.7
+      "reading": 11030.4,
+      "writing": 427.1
+    },
+    "+ 8-bit weights": {
+      "kernels": 392,
+      "reading": 12245.8,
+      "writing": 517.6
     }
   }
 }

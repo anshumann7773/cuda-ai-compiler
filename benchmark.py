@@ -32,6 +32,8 @@ VERSIONS = {            # each version adds one optimisation
     "+ 16-bit weights": c.Options(one_launch=False),
     "+ one launch": c.Options(),
 }
+LLM_VERSIONS = {**{name: (options, False) for name, options in VERSIONS.items()},
+                "+ 8-bit weights": (c.Options(), True)}         # rounds the weights
 PROMPT = [5 + 37 * i for i in range(256)]       # any 256 tokens do, only the speed matters
 COUNT = {"cpu": 24, "cuda": 128}                # tokens to write
 
@@ -121,8 +123,8 @@ def benchmark_torch(folder, target, runs):
 def benchmark_llm(target, runs, profile):
     print(f"\nSmolLM2-135M{'':19}{'kernels':>8}{'reading':>11}{'writing':>12}   tokens per second")
     result = {}
-    for name, options in VERSIONS.items():      # one at a time, to save memory
-        model = LanguageModel(LLM, target, options)
+    for name, (options, int8) in LLM_VERSIONS.items():      # one at a time, to save memory
+        model = LanguageModel(LLM, target, options, int8=int8)
         llm_speed(model, 5)
         reading, writing = (statistics.median(v) for v in zip(
             *(llm_speed(model, COUNT[target]) for _ in range(runs))))

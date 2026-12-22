@@ -62,9 +62,24 @@ The code generator needs little for this. It writes the formula 16 times, and be
 
 - **Loops without conditions.** A sum over two joined tensors would check in every round which one it is in. It becomes two loops.
 - **16-bit weights.** The model file has its weights in *bfloat16*, the upper half of a float. The compiler notices that the lower half is always zero and stores 16 bits. The results stay exactly the same.
-- **Two weights per load.** On the GPU, two 16-bit weights that a sum needs one after the other are stored in one 32-bit word, so one instruction loads both.
+- **Several weights per load.** On the GPU, two 16-bit or four 8-bit weights that a sum needs one after the other are stored in one 32-bit word, so one instruction loads them all.
 - **Four numbers per load.** A GPU thread can load 2 or 4 neighbours with one instruction, if their address is a multiple of that. The compiler takes four rounds of a sum at once and looks for such neighbours.
 - **Shared memory for temporary tensors.** Once the last kernel has read a tensor, its place is free for another one.
+
+## 8-bit weights
+
+`c.quantized(w)` stores a table in 8 bits per number: whole numbers from -127 to 127, and a scale for each row. The scale is the largest weight of the row divided by 127. This rounds the weights, so it is a choice of the user and not of the compiler.
+
+For the compiler, it is an ordinary multiplication of two weights:
+
+```
+y[t, r] = sum over i of x[t, i] * (w[r, i] * scale[r])
+```
+
+Two general rules turn this into fast code:
+
+- **Pull factors out of sums.** `scale[r]` is the same in every round. `pull_out` in [expr.py](../compiler/expr.py) moves it behind the sum, so it costs one multiplication per result.
+- **Store numbers in as few bits as possible.** `pack` in [program.py](../compiler/program.py) sees that all numbers of `w` are small whole numbers and stores them in 8 bits. It would do that for any other weight, too.
 
 ## One launch for everything
 
@@ -74,6 +89,7 @@ So the compiler also writes one large kernel, `all_kernels`, with all others as 
 
 - **Waiting.** A stage may only start when the numbers that it reads are finished, also those from other blocks. `__syncthreads()` works only inside a block, so `wait_for_all` counts in global memory how many blocks have arrived.
 - **Waiting less often.** The queries, keys and values of a layer do not need each other. `sort_by_levels` puts such kernels side by side, with no wait in between. Then their results must not share memory, so the memory is planned after the sorting.
+- **Using all processors.** Many stages have work for only a few blocks. `Teams` lets each stage begin at the block after the last one of the stage before, so queries, keys and values are computed by different processors at the same time.
 - **When.** The stages do without unroll and jam. The program decides at every start: a few tokens use the single launch, a long prompt uses separate kernels.
 
 ## How it is tested
@@ -89,6 +105,7 @@ So the compiler also writes one large kernel, `all_kernels`, with all others as 
 2. Softmax needs the largest number of a row, then a sum, then a division. Why can one kernel do it all?
 3. Why does the GPU want the weights by columns and the CPU by rows?
 4. What does unroll and jam save, and what limits how far you can take it?
-5. Two temporary tensors share memory. What would go wrong if the compiler got the last use of one of them wrong?
-6. Why does `wait_for_all` need `__threadfence()`? And what would happen if there were more blocks than the GPU can run at the same time?
-7. Where can this cost estimate be wrong? What would you measure to improve it?
+5. Why does each row of an 8-bit table have its own scale? And why may the scale leave the sum?
+6. Two temporary tensors share memory. What would go wrong if the compiler got the last use of one of them wrong?
+7. Why does `wait_for_all` need `__threadfence()`? And what would happen if there were more blocks than the GPU can run at the same time?
+8. Where can this cost estimate be wrong? What would you measure to improve it?
