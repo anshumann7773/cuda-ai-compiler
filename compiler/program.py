@@ -11,9 +11,9 @@ from pathlib import Path
 
 import numpy as np
 
-from compiler.codegen import generate
+from compiler.codegen import generate, worth_one_launch
 from compiler.fuse import Fusion, reachable
-from compiler.plan import choose_jam, choose_layouts, choose_pairs, natural, plan_memory
+from compiler.plan import choose_jam, choose_layouts, choose_pairs, natural, plan_memory, sort_by_levels
 
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
@@ -28,6 +28,7 @@ class Options:
     jam: int = 4                # results that one thread computes together, 1: off
     pack: bool = True           # store weights in 16 bits where nothing gets lost
     reuse_memory: bool = True   # let temporary tensors share memory
+    one_launch: bool = True     # CUDA: start all kernels together when there is little work
 
 
 def compile(outputs, target="cpu", options=Options()):
@@ -57,14 +58,19 @@ class Program:
         for tensor in self.inputs:
             self.layouts.setdefault(tensor, natural(tensor))
         jams = [choose_jam(k, self.layouts, language, options.jam) for k in self.kernels]
-        places, self.memory = plan_memory(self.kernels, self.outputs, options.reuse_memory)
+        levels = None
+        if language == "cuda" and options.one_launch and worth_one_launch(self.kernels, jams):
+            jam_of = dict(zip(self.kernels, jams))
+            self.kernels, levels = sort_by_levels(self.kernels)
+            jams = [jam_of[k] for k in self.kernels]
+        places, self.memory = plan_memory(self.kernels, self.outputs, options.reuse_memory, levels)
         packed = {t: p for t in tensors if t.kind == "weight" and options.pack
                   and (p := pack(t.data)) is not None}
         if language == "cuda" and options.layout:
             choose_pairs(self.kernels, self.layouts, packed)
         self.source, weights, self.states = generate(
             self.kernels, self.layouts, packed, jams, places, self.memory, self.symbols,
-            self.inputs, self.outputs, language, options.jam)
+            self.inputs, self.outputs, language, options.jam, levels)
 
         self.weights = [self.layouts[t].arrange(packed.get(t, t.data)) for t in weights]
         self.library = ctypes.CDLL(str(build(self.source, target)))
@@ -185,7 +191,7 @@ def build_command(target):
         return [os.environ.get("NVCC", "nvcc"), "-O3", "-std=c++17", "-shared", "-Xcompiler", "-fPIC", include]
     flags = ["-O3", "-std=c++17", "-shared", "-fPIC", "-ffp-contract=fast", "-Wno-unknown-pragmas", include]
     if target == "fake":
-        return [os.environ.get("CXX", "g++"), *flags, "-O1", f"-I{RUNTIME / 'fake'}"]
+        return [os.environ.get("CXX", "g++"), *flags, "-O1", "-fopenmp", f"-I{RUNTIME / 'fake'}"]
     if platform.system() == "Darwin":
         # Apple's compiler needs a separate library for threads: brew install libomp
         libomp = Path("/opt/homebrew/opt/libomp")

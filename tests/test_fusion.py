@@ -108,3 +108,13 @@ def test_wrong_arguments_are_refused():
             program(**wrong)
     with pytest.raises(ValueError):
         c.compile([table(10, 4).take(c.input("rows", 2, limit=10))])(rows=[3, 10])
+
+
+def test_kernels_that_do_not_need_each_other_share_a_level():
+    x = c.input("x", 4, 8)
+    a, b = (x @ c.weight(np.ones((8, 16), np.float32)) for _ in range(2))
+    y = (a.softmax() @ c.weight(np.ones((16, 8), np.float32))) + (b.softmax() @ c.weight(np.ones((16, 8), np.float32)))
+    source = c.compile([y], "fake").source
+    kernels = source.count("_stage(t.team")
+    waits = source.count("wait_for_all(")
+    assert waits < kernels - 1              # one by one, there would be a wait between any two

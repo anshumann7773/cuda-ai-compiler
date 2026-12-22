@@ -7,7 +7,11 @@
 // barrier. FAKE_CUDA_REVERSE=1 runs blocks and threads in the opposite order. A
 // correct kernel gives the same result; one with a race condition usually does not.
 // It says nothing about speed.
+//
+// PROCESSORS blocks run at the same time, each on its own CPU thread, so blocks can
+// also wait for each other. Needs -fopenmp.
 #pragma once
+#include <sched.h>
 #include <ucontext.h>
 
 #include <cmath>
@@ -19,23 +23,28 @@
 #define __global__
 #define __host__
 #define __device__
-#define __shared__ static
+#define __shared__ static thread_local
+#define WAIT_A_MOMENT() sched_yield()
+#define STAGE static
+#define STAGE_THREADS 256
+#define __launch_bounds__(threads)
 
 struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
 };
-inline dim3 blockIdx, threadIdx, blockDim, gridDim;
+inline thread_local dim3 blockIdx, threadIdx, blockDim, gridDim;
 
 namespace fake {
+constexpr int PROCESSORS = 4;
 struct Fiber {
     ucontext_t context;
     std::vector<char> stack = std::vector<char>(32 * 1024);
     bool done;
 };
-inline std::vector<Fiber> fibers;
-inline ucontext_t scheduler;
-inline Fiber* current;
+inline thread_local std::vector<Fiber> fibers;
+inline thread_local ucontext_t scheduler;
+inline thread_local Fiber* current;
 inline std::function<void()> body;
 
 inline void fiber_main() {
@@ -70,13 +79,14 @@ inline void run_block(unsigned threads, bool reverse) {
 
 template <class Kernel, class... Args>
 void launch(dim3 grid, dim3 block, Kernel kernel, Args... args) {
-    const bool reverse = std::getenv("FAKE_CUDA_REVERSE") != nullptr;
-    gridDim = grid;
-    blockDim = block;
+    static const bool reverse = std::getenv("FAKE_CUDA_REVERSE") != nullptr;
     body = [=] { kernel(args...); };
     const unsigned blocks = grid.x * grid.y;
+    #pragma omp parallel for schedule(static, 1) num_threads(PROCESSORS)
     for (unsigned k = 0; k < blocks; ++k) {
         const unsigned b = reverse ? blocks - 1 - k : k;
+        gridDim = grid;
+        blockDim = block;
         blockIdx = dim3(b % grid.x, b / grid.x, 0);
         run_block(block.x * block.y, reverse);
     }
@@ -85,10 +95,19 @@ void launch(dim3 grid, dim3 block, Kernel kernel, Args... args) {
 
 inline void __syncthreads() { swapcontext(&fake::current->context, &fake::scheduler); }
 
+inline void __threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+inline int atomicAdd(int* p, int x) { return __atomic_fetch_add(p, x, __ATOMIC_SEQ_CST); }
+
+enum cudaDeviceAttr { cudaDevAttrMultiProcessorCount };
 enum cudaError_t { cudaSuccess, cudaErrorMemoryAllocation };
 enum cudaMemcpyKind { cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost };
 
 inline const char* cudaGetErrorString(cudaError_t) { return "fake CUDA error"; }
+inline cudaError_t cudaGetDevice(int* device) { *device = 0; return cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr, int) {
+    *value = fake::PROCESSORS;
+    return cudaSuccess;
+}
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 template <class T> cudaError_t cudaMalloc(T** p, size_t bytes) {
     *p = static_cast<T*>(std::malloc(bytes));

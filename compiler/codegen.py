@@ -190,7 +190,7 @@ class Body:
             i, end = v.value[0], integer(size)
             header = f"int {i} = 0; {i} < {end}; ++{i}"
             if k == 0 and loops in ("each", "rows"):
-                me, all = ("group", "groups") if loops == "each" else ("threadIdx.x", "blockDim.x")
+                me, all = ("group", "groups") if loops == "each" else ("team.me", "team.threads")
                 header = f"int {i} = {me}; {i} < {end}; {i} += {all}"
             innermost = k == len(nest) - 1 and not lanes
             if loops == "simd" and innermost and not any(e.op == "reduce" and v in e.free
@@ -218,9 +218,9 @@ class Body:
         self.write(inside - 1, "}")
         for s, name in parts.items():
             if loops in ("each", "rows"):
-                lanes = "LANES, groups" if loops == "each" else "1, blockDim.x"
+                lanes = "LANES, groups" if loops == "each" else "1, team.threads"
                 operation = "Add" if s.value == "sum" else "Larger"
-                self.write(depth, f"{name} = combine<{operation}>({name}, shares, {lanes});")
+                self.write(depth, f"{name} = combine<{operation}>({name}, team, {lanes});")
             known[s] = name
 
     def lane_loop(self, depth):
@@ -448,11 +448,11 @@ class KernelCode:
         self.shares = self.kernel.kind == "rows" or bool(body.sums(self.values, {}, self.variables))
         if self.kernel.kind == "rows":
             more = []
-            self.decode("blockIdx.x", self.space[:-1])
-            self.write_row({}, 1, "rows", "int {0} = threadIdx.x; {0} < {1}; {0} += blockDim.x")
+            self.decode("team.number", self.space[:-1])
+            self.write_row({}, 1, "rows", "int {0} = team.me; {0} < {1}; {0} += team.threads")
         elif self.shares:
             more = ["int columns", "int others", "int groups"]
-            body.write(1, "const Place place = find_place(columns, others, groups);")
+            body.write(1, "const Place place = find_place(team, columns, others, groups);")
             body.write(1, "const int group = place.group;")
             self.decode("place.other", self.space[:-1])
             if self.space:
@@ -464,12 +464,23 @@ class KernelCode:
             body.write(1, "}")
         else:
             more = ["int count"]
-            body.write(1, "const int index = blockIdx.x * blockDim.x + threadIdx.x;")
+            body.write(1, "const int index = team.number * team.threads + team.me;")
             body.write(1, "if (index >= count) return;")
             self.decode("index", self.space)
             self.store(1, body.block(self.values, {}, self.variables, 1, None))
-        lines = ["    __shared__ float shares[MAX_THREADS];"] * self.shares + body.lines
-        return f"__global__ void @NAME@({', '.join(['@PARAMETERS@', *more])}) {{\n" + "\n".join(lines) + "\n}\n"
+        return f"@START@{', '.join(['@PARAMETERS@', *more])}) {{\n@TEAM@" + "\n".join(body.lines) + "\n}\n"
+
+    def function(self, name, stage=False):
+        """The finished text: a kernel, or a stage of a kernel that contains several."""
+        if stage:
+            start, team = f"STAGE void {name}_stage(Team team, ", ""
+        elif self.target == "cuda":
+            start = f"__global__ void {name}("
+            team = ("    __shared__ float shares[MAX_THREADS];\n    const Team team = whole_block(shares);\n"
+                    if self.shares else "    const Team team = whole_block(nullptr);\n")
+        else:
+            return self.text.replace("@NAME@", name)
+        return self.text.replace("@START@", start).replace("@TEAM@", team)
 
     def counts(self, steps):
         """How many different positions the threads have to visit along every axis."""
@@ -495,8 +506,8 @@ class KernelCode:
 
     # --- starting it ---
 
-    def start(self, step, name, pointers, first=None, steps=None):
-        """The code that runs this kernel once."""
+    def start(self, step, name, pointers, first=None, steps=None, stage=False):
+        """The code that runs this kernel once, on its own or as a stage."""
         arguments = [*pointers]
         if self.jammed:
             arguments += [first, steps]
@@ -507,47 +518,62 @@ class KernelCode:
         counts = self.counts(steps)
         others = " * ".join(counts[:-1]) or "1"
         if self.kernel.kind == "rows":
-            before, blocks, threads = "", others, f"row_threads({counts[-1]})"
+            before, blocks = "", others
+            threads = f"row_threads({counts[-1]}{', blockDim.x' * stage})"
         elif self.shares:
             length = max(largest(s) for s in self.body.lengths)
             before = (f"const int columns = {counts[-1] if counts else 1}, others = {others}, "
-                      f"groups = groups_for(columns * others, {length}); ")
+                      f"groups = groups_for(columns * others, {length}{', blockDim.x, room' * stage}); ")
             blocks, threads = "blocks_with_sums(columns, others, groups)", "threads_with_sums(others, groups)"
             arguments += ["columns", "others", "groups"]
         else:
             before = f"const int count = {' * '.join(counts) or '1'}; "
             blocks, threads = "blocks_for(count, SIMPLE_THREADS)", "SIMPLE_THREADS"
             arguments.append("count")
+        if stage:
+            return [f"{{ {before}for (Teams t({blocks}, {threads}, shares); t.more(); t.next())",
+                    f"    {name}_stage({', '.join(['t.team', *arguments])}); }}"]
         return [f"{{ {before}const int blocks = {blocks}, threads = {threads}; Timer timer({step});",
                 f"  if (blocks > 0) {name}<<<blocks, threads>>>({', '.join(arguments)}); }}"]
 
 
 # --- the whole program ---------------------------------------------------------------------
 
-def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, outputs, target, width):
-    """Returns the source code, the weights and states in the order that it expects."""
-    functions, calls = {}, []
+def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, outputs, target, width, levels):
+    """Returns the source code, the weights and states in the order that it expects.
+
+    With `levels`, the CUDA code also gets one large kernel that contains all others.
+    """
+    functions, names, calls, stages, stage_calls = {}, set(), [], {}, []
     weights, states = {}, {}
 
-    def pointer(tensor):
+    def pointer(tensor, stage=False):
         kind = c_type(tensor, layouts, packed)
-        if tensor.kind == "weight": place = f"weights[{weights.setdefault(tensor, len(weights))}]"
-        elif tensor.kind == "state": place = f"states[{states.setdefault(tensor, len(states))}]"
-        elif tensor.kind == "input": place = f"inputs[{inputs.index(tensor)}]"
-        elif tensor in outputs: place = f"outputs[{outputs.index(tensor)}]"
+        if tensor.kind in ("weight", "state"):
+            table = weights if tensor.kind == "weight" else states
+            number = table.setdefault(tensor, len(table))
+            place = f"{tensor.kind}s[{number}]"
+            if stage:                               # see allocate_all in cuda.h
+                place = f"{tensor.kind}s + {sum(round_up(size_in_bytes(t, packed)) for t in list(table)[:number])}"
+        elif tensor.kind == "input": place = f"input{inputs.index(tensor)}" if stage else f"inputs[{inputs.index(tensor)}]"
+        elif tensor in outputs: place = f"output{outputs.index(tensor)}" if stage else f"outputs[{outputs.index(tensor)}]"
         else: place = f"arena + {places[tensor]}"
         return f"({kind}*)({place})"
 
-    def add(step, kernel, first=None, steps=None, **options):
+    def add(step, kernel, first=None, steps=None, stage=False, **options):
         code = KernelCode(kernel, layouts, packed, symbols, target, **options)
-        if code.text not in functions:              # equal layers share their kernels
+        table = stages if stage else functions
+        if code.text not in table:                  # equal layers share their kernels
             label = kernel_label(kernel) + (f"_x{code.width * code.wide}" if code.width > 1 else "")
-            names = set(functions.values())
-            name = next(n for n in (label, *(f"{label}_{k}" for k in range(2, 9999))) if n not in names)
-            functions[code.text] = name
-        name = functions[code.text]
-        pointers = [pointer(kernel.buffer), *map(pointer, code.buffers)]
-        calls.extend(code.start(step, name, pointers, first, steps))
+            if stage and code.text in functions:
+                name = functions[code.text][0]
+            else:
+                name = next(n for n in (label, *(f"{label}_{k}" for k in range(2, 9999))) if n not in names)
+            names.add(name)
+            table[code.text] = name, code
+        name = table[code.text][0]
+        pointers = [pointer(t, stage) for t in (kernel.buffer, *code.buffers)]
+        (stage_calls if stage else calls).extend(code.start(step, name, pointers, first, steps, stage))
         kernel.name = kernel.name or name
 
     for step, (kernel, jam) in enumerate(zip(kernels, jams)):
@@ -562,17 +588,25 @@ def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, ou
         if fixed is None or fixed % width:          # what is left after the last full group
             add(step, kernel, f"{text} / {width} * {width}", f"{text} % {width}", jam=jam, width=1)
 
-    def bytes_of(tensor):
-        sizes = [brackets(integer(s)) for s in tensor.shape] or ["1"]
-        return " * ".join([str(2 if tensor in packed else 4), *(f"size_t({s})" for s in sizes)])
+    if levels:
+        for step, kernel in enumerate(kernels):
+            if step and levels[step] != levels[step - 1]:
+                stage_calls.append("wait_for_all(arrived, goal);")
+            add(step, kernel, stage=True)
 
     def table(name, tensors):
-        return f"    {name} = {{{', '.join(map(bytes_of, tensors))}}};"
+        return f"    {name} = {{{', '.join(bytes_of(t, packed) for t in tensors)}}};"
     parameters = "".join(f"    const int {s.value[0]} = symbols[{k}];\n" for k, s in enumerate(symbols))
     source = [f'// Written by the compiler. {len(kernels)} kernels per run.', f'#include "{target}.h"', ""]
-    source += [text.replace("@NAME@", name) for text, name in functions.items()]
-    source += ["void Program::run(const int* symbols) {",
-               parameters + "    " + "\n    ".join(calls), "}", "",
+    source += [code.function(name) for name, code in functions.values()]
+    choice = ""
+    if levels:
+        source += [code.function(name, stage=True) for name, code in stages.values()]
+        source.append(all_kernels(symbols, inputs, outputs, stage_calls))
+        choice = start_all_kernels(kernels, jams, symbols, inputs, outputs)
+    owner = "CudaProgram" if target == "cuda" else "Program"
+    source += [f"void {owner}::run(const int* symbols) {{",
+               parameters + choice + "    " + "\n    ".join(calls), "}", "",
                "void Program::sizes(const int* symbols) {", parameters.rstrip("\n"),
                table("input_bytes", inputs), table("output_bytes", outputs), "}", "",
                "void Program::describe() {",
@@ -580,6 +614,71 @@ def generate(kernels, layouts, packed, jams, places, memory, symbols, inputs, ou
                f"    arena_bytes = {max(memory, 256)};",
                f"    input_count = {len(inputs)}, output_count = {len(outputs)};", "}", ""]
     return "\n".join(source), list(weights), list(states)
+
+
+def bytes_of(tensor, packed):
+    sizes = [brackets(integer(s)) for s in tensor.shape] or ["1"]
+    return " * ".join([str(2 if tensor in packed else 4), *(f"size_t({s})" for s in sizes)])
+
+
+def size_in_bytes(tensor, packed):
+    return (2 if tensor in packed else 4) * tensor.largest_size()
+
+
+def round_up(size, unit=256):
+    return -(-size // unit) * unit
+
+
+# --- one launch for everything ---
+
+SMALL = 1 << 22         # multiplications of a kernel up to which unroll and jam hardly matters
+
+
+def work(kernel, size_of):
+    """About how many rounds the loops of a kernel do."""
+    longest = max((size_of(e.args[2]) for e in expr.walk(kernel.value) if e.op == "reduce"), default=1)
+    for _, size in kernel.space:
+        longest *= size_of(size)
+    return longest
+
+
+def worth_one_launch(kernels, jams):
+    """Can the work be small enough for a single launch? Its stages do without unroll and jam."""
+    return len(kernels) > 1 and all(work(k, lambda s: s.bounds[0]) <= SMALL
+                                    for k, jam in zip(kernels, jams) if jam is not None)
+
+
+def all_kernels(symbols, inputs, outputs, calls):
+    parameters = ["char* weights", "char* states", "char* arena",
+                  *(f"void* input{k}" for k in range(len(inputs))),
+                  *(f"void* output{k}" for k in range(len(outputs))),
+                  "int* arrived", *(f"int {s.value[0]}" for s in symbols)]
+    return "\n".join(["// __launch_bounds__ makes nvcc use so few registers that a block of this size fits.",
+                      f"__global__ __launch_bounds__(STAGE_THREADS) void all_kernels({', '.join(parameters)}) {{",
+                      "    __shared__ float shares[STAGE_THREADS];",
+                      "    const int room = gridDim.x * blockDim.x;",
+                      "    int goal = 0;",
+                      "    " + "\n    ".join(calls), "}", ""])
+
+
+def start_all_kernels(kernels, jams, symbols, inputs, outputs):
+    """The choice between one launch and many, made when the sizes are known."""
+    amounts = {}
+    for kernel, jam in zip(kernels, jams):
+        if jam is not None:
+            sizes = [s for _, s in kernel.space]
+            sums = [e.args[2] for e in expr.walk(kernel.value) if e.op == "reduce"]
+            sizes += [max(sums, key=largest)] if sums else []
+            amounts[" * ".join(["1.0", *(brackets(integer(s)) for s in sizes)])] = None
+    conditions = ["!kernel_seconds", *(f"{a} <= {SMALL}" for a in amounts)]
+    arguments = ["weight_memory", "state_memory", "arena", *(f"inputs[{k}]" for k in range(len(inputs))),
+                 *(f"outputs[{k}]" for k in range(len(outputs))), "arrived", *(s.value[0] for s in symbols)]
+    return "\n".join(["    // Little work: a single launch for everything.",
+                      f"    if ({' && '.join(conditions)}) {{",
+                      "        static const int blocks = count_processors(), threads = STAGE_THREADS;",
+                      "        CHECK(cudaMemset(arrived, 0, sizeof(int)));",
+                      f"        all_kernels<<<blocks, threads>>>({', '.join(arguments)});",
+                      "        return;", "    }", ""])
 
 
 def kernel_label(kernel):

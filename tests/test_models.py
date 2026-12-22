@@ -15,7 +15,7 @@ from models.onnx_import import load
 HERE = Path(__file__).resolve().parent
 TARGETS = ["cpu", "fake", pytest.param("cuda", marks=pytest.mark.skipif(
     not (shutil.which("nvcc") and shutil.which("nvidia-smi")), reason="needs an NVIDIA GPU"))]
-PLAIN = c.Options(fuse=False, layout=False, jam=1, pack=False, reuse_memory=False)
+PLAIN = c.Options(fuse=False, layout=False, jam=1, pack=False, reuse_memory=False, one_launch=False)
 
 
 @pytest.mark.parametrize("options", [c.Options(), PLAIN], ids=["optimised", "plain"])

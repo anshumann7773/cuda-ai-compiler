@@ -140,7 +140,8 @@ class RandomNetwork:
 
 def random_options(random):
     on = lambda: bool(random.random() < 0.75)
-    return c.Options(fuse=on(), layout=on(), jam=int(random.choice([1, 2, 4])), pack=on(), reuse_memory=on())
+    return c.Options(fuse=on(), layout=on(), jam=int(random.choice([1, 2, 4])), pack=on(), reuse_memory=on(),
+                     one_launch=on())
 
 
 @pytest.mark.parametrize("target", ["cpu", "fake"])

@@ -141,14 +141,34 @@ def choose_jam(kernel, layouts, target, width):
     return best
 
 
-def plan_memory(kernels, outputs, reuse=True):
+def sort_by_levels(kernels):
+    """Puts kernels that do not need each other next to each other.
+
+    Returns the kernels in the new order and the level of each. Kernels of one level can run
+    at the same time. Everything they read was written on an earlier level.
+    """
+    written, read = {}, {}                          # tensor -> the last level that did it
+    levels = {}
+    for kernel in kernels:
+        sources = {load.value for load in kernel.loads()}
+        earlier = [written.get(t, -1) for t in (*sources, kernel.buffer)] + [read.get(kernel.buffer, -1)]
+        level = levels[kernel] = 1 + max(earlier)
+        written[kernel.buffer] = level
+        for t in sources:
+            read[t] = max(read.get(t, -1), level)
+    kernels = sorted(kernels, key=levels.get)       # keeps the order within a level
+    return kernels, [levels[k] for k in kernels]
+
+
+def plan_memory(kernels, outputs, reuse=True, levels=None):
     """Gives every temporary tensor a place in one big block of memory.
 
+    With `levels`, kernels of the same level run at the same time.
     A place is free again after the last kernel that reads it. Large tensors choose first.
     Returns the positions in bytes and the size of the block.
     """
     first, last = {}, {}
-    for step, kernel in enumerate(kernels):
+    for step, kernel in zip(levels or range(len(kernels)), kernels):
         tensor = kernel.buffer
         if tensor.kind != "state" and tensor not in outputs:
             first[tensor] = last[tensor] = step
