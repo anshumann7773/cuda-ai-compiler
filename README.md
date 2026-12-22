@@ -42,22 +42,22 @@ Measured on a Tesla T4 in Google Colab, medians of 3 runs. All versions compute 
 
 | | reading a prompt | writing |
 |---|---|---|
-| **This compiler** | **6,791** | **380** |
+| **This compiler** | **10,670** | **389** |
 | cuda-llm-engine, first version | 2,209 | 122 |
 | cuda-llm-engine, 16-bit weights | 10,981 | 292 |
 | cuda-llm-engine, 16-bit weights and one launch per token | 11,035 | 417 |
 | PyTorch, float16 | 6,531 | 26 |
 | PyTorch, float16, `torch.compile` | not measured | 268 |
 
-The numbers come from different Colab sessions. In an earlier one, the compiler read 7,705 tokens per second with the same kernels. With 8-bit weights, which the compiler does not have, cuda-llm-engine writes 525.
+The numbers come from different Colab sessions. Speeds change by up to about 10% from run to run. With 8-bit weights, which the compiler does not have, cuda-llm-engine writes 525.
 
 **U-Net of the fluid simulator**, one image, including the copies to and from the GPU:
 
 | | time |
 |---|---|
-| **This compiler** | **1.8 ms** |
-| PyTorch | 4.0 ms |
-| PyTorch with `torch.compile` | 2.9 to 4.0 ms, in three sessions |
+| **This compiler** | **1.7 ms** |
+| PyTorch | 4.0 to 4.5 ms, in four sessions |
+| PyTorch with `torch.compile` | 2.9 to 4.0 ms, in four sessions |
 
 One image is a small job. Larger batches were not measured.
 

@@ -54,15 +54,16 @@ y[t, r] = sum over i of x[t, i] * w[r, i]
 
 `w[r, i]` does not depend on `t`. A thread that computes `t`, `t+1`, `t+2` and `t+3` together loads each weight once instead of four times. The compiler looks for the axis that saves the most memory traffic this way. If the length is not a multiple of 4, a second kernel does the rest.
 
-On the GPU, a thread also takes 4 neighbours along the other axis, so it computes a tile of 4 x 4 results. Each round of the sum then does 16 multiplications with only 4 + 4 numbers, where the simple version loads 2 numbers for a single multiplication.
+On the GPU, a thread also takes 4 results along the other axis, so it computes a tile of 4 x 4 results. Each round of the sum then does 16 multiplications with only 4 + 4 numbers, where the simple version loads 2 numbers for a single multiplication.
 
 The code generator needs little for this. It writes the formula 16 times, and because equal formulas are one object, every shared number is loaded once.
 
-## Four smaller ones
+## Five smaller ones
 
 - **Loops without conditions.** A sum over two joined tensors would check in every round which one it is in. It becomes two loops.
 - **16-bit weights.** The model file has its weights in *bfloat16*, the upper half of a float. The compiler notices that the lower half is always zero and stores 16 bits. The results stay exactly the same.
 - **Two weights per load.** On the GPU, two 16-bit weights that a sum needs one after the other are stored in one 32-bit word, so one instruction loads both.
+- **Four numbers per load.** A GPU thread can load 2 or 4 neighbours with one instruction, if their address is a multiple of that. The compiler takes four rounds of a sum at once and looks for such neighbours.
 - **Shared memory for temporary tensors.** Once the last kernel has read a tensor, its place is free for another one.
 
 ## One launch for everything
