@@ -10,6 +10,7 @@ from onnx.reference import ReferenceEvaluator
 
 import compiler as c
 from compiler.tensor import Tensor, as_int, operation
+from models import winograd
 
 OPERATIONS = {}
 
@@ -27,6 +28,9 @@ def load(path, **sizes):
     """
     model = onnx.load(str(path))
     graph = model.graph
+    version = next(v.version for v in model.opset_import if v.domain in ("", "ai.onnx"))
+    if version < 7:                                 # those have other rules for a + b
+        raise ValueError(f"ONNX files need at least version 7 of the operations, this one has {version}")
     # Numbers from the file stay NumPy arrays until an operation needs them as tensors:
     # some of them are not weights, but the shapes and axes of an operation.
     values = {w.name: numpy_helper.to_array(w) for w in graph.initializer}
@@ -41,7 +45,8 @@ def load(path, **sizes):
 
     for node in graph.node:
         arguments = [values[name] if name else None for name in node.input]
-        if not any(isinstance(a, Tensor) for a in arguments):       # all known: compute it now
+        if not any(isinstance(a, Tensor) for a in arguments) and node.op_type not in CHANGED:
+            # All numbers are known, so compute it now.
             given = {name: a for name, a in zip(node.input, arguments) if name}
             values.update(zip(node.output, compute_now(node, given, model.opset_import)))
             continue
@@ -51,6 +56,8 @@ def load(path, **sizes):
             arguments = [tensor(a, names) for a in arguments]
         options = {a.name: helper.get_attribute_value(a) for a in node.attribute}
         options = {k: v.decode() if isinstance(v, bytes) else v for k, v in options.items()}
+        if node.op_type in CHANGED:
+            options["version"] = version
         if node.op_type == "Split":
             options["count"] = len(node.output)
         results = OPERATIONS[node.op_type](*arguments, **options)
@@ -75,7 +82,8 @@ def tensor(x, names=None):
 
 
 TENSORS_ONLY = {"Add", "Sub", "Mul", "Div", "Max", "Min", "MatMul", "Gemm", "Conv", "InstanceNormalization",
-                "BatchNormalization", "LayerNormalization", "Concat"}
+                "BatchNormalization", "LayerNormalization", "Concat", "Softmax"}
+CHANGED = {"Softmax", "Resize"}         # operations that did something else in older files
 
 
 def numbers(x):
@@ -98,8 +106,12 @@ for name, function in {
 
 
 @onnx_operation
-def Softmax(x, axis=-1):
-    return x.softmax(axis)
+def Softmax(x, axis=None, version=13):
+    if version >= 13:
+        return x.softmax(-1 if axis is None else axis)
+    # Before version 13, all axes from this one on counted as one.
+    axis = 1 if axis is None else axis % x.rank
+    return Flatten(x, axis).softmax().reshape(*x.shape)
 
 
 @onnx_operation
@@ -215,7 +227,9 @@ def Pad(x, pads, value=None, axes=None, mode="constant"):
 
 @onnx_operation
 def Resize(x, roi=None, scales=None, new_sizes=None, mode="nearest",
-           coordinate_transformation_mode="half_pixel", nearest_mode="round_prefer_floor", **_):
+           coordinate_transformation_mode="half_pixel", nearest_mode="round_prefer_floor", version=11, **_):
+    if version < 11:                                # Resize(x, scales), with only one kind of "nearest"
+        scales, coordinate_transformation_mode, nearest_mode = roi, "asymmetric", "floor"
     old = sizes(x)
     new = numbers(new_sizes) if new_sizes is not None else \
         [int(s * f) for s, f in zip(old, np.asarray(scales).ravel())]
@@ -282,7 +296,9 @@ def LayerNormalization(x, scale, bias=None, axis=-1, epsilon=1e-5, **_):
 
 
 @onnx_operation
-def BatchNormalization(x, scale, bias, mean, variance, epsilon=1e-5, **_):
+def BatchNormalization(x, scale, bias, mean, variance, epsilon=1e-5, spatial=1, training_mode=0, **_):
+    if not spatial or training_mode:
+        raise ValueError("BatchNormalization is only supported for finished networks, with one mean per channel")
     # The mean and the variance are fixed after training, so all of this is known now.
     factor = scale.data / np.sqrt(variance.data + epsilon)
     offset = bias.data - mean.data * factor
@@ -291,14 +307,19 @@ def BatchNormalization(x, scale, bias, mean, variance, epsilon=1e-5, **_):
 
 # --- sliding windows ---
 
-def pad_and_slide(x, size, stride, dilation, pads, auto_pad, value=0.0):
-    """[b, c, h, w] -> [b, c, new h, new w, window h, window w]"""
+def pad(x, count, pads, auto_pad, value=0.0):
     if auto_pad not in ("NOTSET", "VALID"):
         raise ValueError(f"auto_pad {auto_pad} is not supported")
-    count = len(size)
     pads = pads or [0] * 2 * count
     for k in range(count):
         x = x.pad(2 + k, pads[k], pads[count + k], value=value)
+    return x
+
+
+def pad_and_slide(x, size, stride, dilation, pads, auto_pad, value=0.0):
+    """[b, c, h, w] -> [b, c, new h, new w, window h, window w]"""
+    count = len(size)
+    x = pad(x, count, pads, auto_pad, value)
     for k in range(count):
         x = x.windows(2 + k, size[k], (stride or [1] * count)[k], (dilation or [1] * count)[k])
     return x
@@ -309,6 +330,9 @@ def pad_and_slide(x, size, stride, dilation, pads, auto_pad, value=0.0):
 def Conv(x, w, bias=None, strides=None, pads=None, dilations=None, group=1, auto_pad="NOTSET", **_):
     outputs, inputs, *window = sizes(w)
     count = len(window)
+    if w.kind == "weight" and winograd.worth_it(inputs, outputs, window, strides, dilations, group):
+        y = winograd.convolution(pad(x, count, pads, auto_pad), w.data)
+        return y if bias is None else y + per_channel(bias, y)
     x = pad_and_slide(x, window, strides, dilations, pads, auto_pad)
     b, _, *place = sizes(x)[:2 + count]
     # y[b, g, o, h, w] = sum over i, kh, kw of x[b, g, i, h + kh, w + kw] * w[g, o, i, kh, kw]

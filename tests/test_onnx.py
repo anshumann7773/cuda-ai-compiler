@@ -6,6 +6,7 @@ from onnx import TensorProto, helper, numpy_helper
 from onnx.reference import ReferenceEvaluator
 
 import compiler as c
+from models import winograd
 from models.onnx_import import load
 
 RANDOM = np.random.default_rng(0)
@@ -139,3 +140,42 @@ def test_open_sizes_and_known_values(tmp_path):
     x = numbers(2, 3, 4)
     result, = c.compile(load(tmp_path / "network.onnx", N=2))(x=x).values()
     np.testing.assert_array_equal(result, x.reshape(2, 12))
+
+
+@pytest.mark.parametrize("target", ["cpu", "fake"])
+@pytest.mark.parametrize("height, width", [(8, 6), (7, 9), (1, 2)])
+def test_winograd_gives_the_same_as_the_usual_convolution(height, width, target, monkeypatch, tmp_path):
+    x = numbers(2, 5, height, width)
+    model = network("Conv", x.shape, [numbers(40, 5, 3, 3), numbers(40)], {"pads": [1, 1, 1, 1]})
+    onnx.save(model, tmp_path / "network.onnx")
+    results = []
+    for channels in (1, 256):                       # from how many channels on is it used?
+        monkeypatch.setattr(winograd, "CHANNELS", channels)
+        program = c.compile(load(tmp_path / "network.onnx"), target)
+        assert len(program.kernels) == (3 if channels == 1 else 1)
+        results += program(x=x).values()
+    np.testing.assert_allclose(*results, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("version, options, axes", [
+    (11, {}, (1, 2)), (11, {"axis": 2}, 2), (11, {"axis": 0}, (0, 1, 2)), (12, {"axis": -2}, (1, 2)),
+    (13, {}, 2), (13, {"axis": 1}, 1)])
+def test_softmax_of_old_files(version, options, axes, tmp_path):
+    """Before version 13, it ran over several axes. ONNX's reference program does not know that."""
+    onnx.save(network("Softmax", (2, 3, 4), [], options, version), tmp_path / "network.onnx")
+    x = numbers(2, 3, 4)
+    result, = c.compile(load(tmp_path / "network.onnx"))(x=x).values()
+    np.testing.assert_allclose(result, np.exp(x) / np.exp(x).sum(axes, keepdims=True), rtol=1e-5)
+
+
+def test_resize_of_old_files(tmp_path):
+    onnx.save(network("Resize", (1, 1, 2, 2), [np.float32([1, 1, 3, 2])], {}, 10), tmp_path / "network.onnx")
+    x = numbers(1, 1, 2, 2)
+    result, = c.compile(load(tmp_path / "network.onnx"))(x=x).values()
+    np.testing.assert_array_equal(result, x.repeat(3, 2).repeat(2, 3))
+
+
+def test_very_old_files_are_refused(tmp_path):
+    onnx.save(network("Relu", (2, 3), [], {}, 6), tmp_path / "network.onnx")
+    with pytest.raises(ValueError, match="version 7"):
+        load(tmp_path / "network.onnx")

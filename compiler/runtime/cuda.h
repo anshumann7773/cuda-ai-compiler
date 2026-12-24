@@ -59,7 +59,8 @@ __device__ inline uint4 four(const uint32_t* p) { return *reinterpret_cast<const
 // Which result does this thread of a kernel with sums compute?
 //
 // 32 threads that move together always take 32 neighbours along the last axis of the result
-// (its columns). If that axis is short, the columns are several axes together. The rest of the team depends on how much work there is:
+// (its columns). If that axis is short, the columns are several axes together. The rest of
+// the team depends on how much work there is:
 //   groups == 1   the other threads take other rows of the result, for the same columns.
 //                 They need the same weights at about the same time.
 //   groups > 1    few results: all groups work on the same ones, and each adds up its share.
