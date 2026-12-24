@@ -142,7 +142,7 @@ class Program:
 
     def report(self):
         """A table of the kernels, for people."""
-        lines = [f"{len(self.kernels)} kernels, {self.memory / 1e6:.1f} MB of temporary memory"]
+        lines = [f"{len(self.kernels)} kernel{'s' * (len(self.kernels) > 1)}, {self.memory / 1e6:.1f} MB of temporary memory"]
         for step, k in enumerate(self.kernels):
             loops = " x ".join(str(s) for _, s in k.space) or "1"
             lines.append(f"{step:4}  {k.name:<32} {k.kind}  {loops}")

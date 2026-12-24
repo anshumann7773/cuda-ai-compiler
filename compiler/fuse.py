@@ -97,6 +97,10 @@ class Fusion:
         self.outputs, self.fuse = list(outputs), fuse
         self.requests = {}          # tensor -> kernel -> positions that the kernel asks for
         self.kernels = []
+        self.users = {}             # tensor -> the tensors that are computed from it
+        for tensor in reachable(self.outputs):
+            for a in tensor.args:
+                self.users.setdefault(a, []).append(tensor)
 
     def run(self):
         # From the results back to the inputs, so all users of a tensor come before it.
@@ -164,7 +168,16 @@ class Fusion:
         (kernel, positions), = users.items()
         if not all(inside(p, tensor.shape) for p in positions):
             return False
+        # The average of an activation, as in  relu(x @ w).mean(),  has few results and much work.
+        # In one kernel, few threads could share it. A sum over several axes is no such case.
+        if any(is_loop(v) for p in positions for i in p for v in i.free) and not self.continues(tensor):
+            return False
         return repeats <= 1 or self.share_rows(kernel, tensor)
+
+    def continues(self, tensor):
+        """Is this sum only one axis of a larger sum?"""
+        users = self.users[tensor]
+        return all(u.kind == "reduce" or u.kind == "view" and self.continues(u) for u in users)
 
     def repeats(self, tensor):
         count = 0

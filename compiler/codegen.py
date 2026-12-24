@@ -3,6 +3,7 @@
 `Body` turns formulas into statements and is the same for both languages. The rest of the
 file puts the loops or threads of each language around it.
 """
+import math
 import re
 
 import numpy as np
@@ -14,7 +15,8 @@ from compiler.plan import SHORT
 from compiler.tensor import as_int, largest
 
 
-LANES = 16          # results that a CPU core computes together, as in runtime/cpu.h
+LANES = 16                  # results that a CPU core computes together, as in runtime/cpu.h
+THREADS_TOGETHER = 32       # threads of a GPU that move together, as LANES in runtime/cuda.h
 
 
 def number(value):
@@ -517,16 +519,15 @@ class KernelCode:
         self.shares = self.kernel.kind == "rows" or bool(body.sums(self.values, {}, self.variables))
         if self.kernel.kind == "rows":
             more = []
-            self.decode("team.number", self.space[:-1])
+            self.decode("team.number", range(len(self.space) - 1))
             self.write_row({}, 1, "rows", "int {0} = team.me; {0} < {1}; {0} += team.threads")
         elif self.shares:
             more = ["int columns", "int others", "int groups"]
             body.write(1, "const Place place = find_place(team, columns, others, groups);")
             body.write(1, "const int group = place.group;")
-            self.decode("place.other", self.space[:-1])
-            if self.space:
-                last, scale = self.space[-1][0].value[0], f" * {self.scale}" * (self.scale > 1)
-                body.write(1, f"const int {last} = place.column{scale};")
+            end = len(self.space)
+            self.decode("place.other", range(end - self.column_axes()))
+            self.decode("place.column", range(end - self.column_axes(), end))
             values = body.block(self.values, {}, self.variables, 1, "each")
             body.write(1, "if (group == 0 && place.exists) {")
             self.store(2, values)
@@ -535,7 +536,7 @@ class KernelCode:
             more = ["int count"]
             body.write(1, "const int index = team.number * team.threads + team.me;")
             body.write(1, "if (index >= count) return;")
-            self.decode("index", self.space)
+            self.decode("index", range(len(self.space)))
             self.store(1, body.block(self.values, {}, self.variables, 1, None))
         return f"@START@{', '.join(['@PARAMETERS@', *more])}) {{\n@TEAM@" + "\n".join(body.lines) + "\n}\n"
 
@@ -560,12 +561,26 @@ class KernelCode:
             counts[-1] = str(self.space[-1][1].value // self.wide)
         return counts
 
-    def decode(self, index, space):
-        """Turns the number of a thread or block into one position per axis."""
+    def column_axes(self):
+        """How many of the last axes do the 32 threads that move together share?
+
+        In an image of 7 x 7, a row has work for only 7 of them. Then they take several rows.
+        """
+        axes, columns = min(1, len(self.space)), 1
+        for k in range(len(self.space) - 1, self.jammed, -1):
+            columns *= largest(self.space[k][1]) // (self.wide if axes == 1 else 1)
+            if columns >= THREADS_TOGETHER or self.space[k][1].op != "int" or self.space[k - 1][1].op != "int":
+                break
+            axes += 1
+        return axes
+
+    def decode(self, index, axes):
+        """Turns the number of a thread or block into one position for each of these axes."""
         rest = index
         counts = self.counts("steps")
-        for k, (v, _) in reversed(list(enumerate(space))):
-            value = rest if k == 0 else f"{rest} % {counts[k]}"
+        for k in reversed(axes):
+            v = self.space[k][0]
+            value = rest if k == axes[0] else f"{rest} % {counts[k]}"
             if k == 0 and self.jammed:
                 value = f"first + {brackets(rest)}" + f" * {self.width}" * (self.width > 1)
             elif k == len(self.space) - 1 and self.scale > 1:
@@ -585,13 +600,14 @@ class KernelCode:
             return [f"{{ Timer timer({step}); {name}({', '.join(arguments)}); }}"]
 
         counts = self.counts(steps)
-        others = " * ".join(counts[:-1]) or "1"
         if self.kernel.kind == "rows":
-            before, blocks = "", others
+            before, blocks = "", " * ".join(counts[:-1]) or "1"
             threads = f"row_threads({counts[-1]}{', blockDim.x' * stage})"
         elif self.shares:
             length = max(largest(s) for s in self.body.lengths)
-            before = (f"const int columns = {counts[-1] if counts else 1}, others = {others}, "
+            end = len(counts) - self.column_axes()
+            columns, others = " * ".join(counts[end:]) or "1", " * ".join(counts[:end]) or "1"
+            before = (f"const int columns = {columns}, others = {others}, "
                       f"groups = groups_for(columns * others, {length}{', blockDim.x, room' * stage}); ")
             blocks, threads = "blocks_with_sums(columns, others, groups)", "threads_with_sums(others, groups)"
             arguments += ["columns", "others", "groups"]
@@ -707,17 +723,19 @@ def round_up(size, unit=256):
 SMALL = 1 << 22         # multiplications of a kernel up to which unroll and jam hardly matters
 
 
-def work(kernel, size_of):
-    """About how many rounds the loops of a kernel do."""
-    longest = max((size_of(e.args[2]) for e in expr.walk(kernel.value) if e.op == "reduce"), default=1)
-    for _, size in kernel.space:
-        longest *= size_of(size)
-    return longest
+def work(kernel):
+    """About how many multiplications does a kernel do? Returns numbers and sizes to multiply."""
+    sums = [e for e in expr.walk(kernel.value) if e.op == "reduce"]
+    if not sums:
+        return [1, *(s for _, s in kernel.space)]
+    longest = max(sums, key=lambda e: largest(e.args[2]))
+    loads = sum(e.op == "load" for e in expr.walk(longest))         # a 3 x 3 convolution has 9 pairs
+    return [max(1, loads // 2), *(s for _, s in kernel.space), longest.args[2]]
 
 
 def worth_one_launch(kernels, jams):
     """Can the work be small enough for a single launch? Its stages do without unroll and jam."""
-    return len(kernels) > 1 and all(work(k, lambda s: s.bounds[0]) <= SMALL
+    return len(kernels) > 1 and all(math.prod(s if isinstance(s, int) else s.bounds[0] for s in work(k)) <= SMALL
                                     for k, jam in zip(kernels, jams) if jam is not None)
 
 
@@ -739,10 +757,8 @@ def start_all_kernels(kernels, jams, symbols, inputs, outputs):
     amounts = {}
     for kernel, jam in zip(kernels, jams):
         if jam is not None:
-            sizes = [s for _, s in kernel.space]
-            sums = [e.args[2] for e in expr.walk(kernel.value) if e.op == "reduce"]
-            sizes += [max(sums, key=largest)] if sums else []
-            amounts[" * ".join(["1.0", *(brackets(integer(s)) for s in sizes)])] = None
+            count, *sizes = work(kernel)
+            amounts[" * ".join([f"{count}.0", *(brackets(integer(s)) for s in sizes)])] = None
     conditions = ["!kernel_seconds", *(f"{a} <= {SMALL}" for a in amounts)]
     arguments = ["weight_memory", "state_memory", "arena", *(f"inputs[{k}]" for k in range(len(inputs))),
                  *(f"outputs[{k}]" for k in range(len(outputs))), "arrived", *(s.value[0] for s in symbols)]

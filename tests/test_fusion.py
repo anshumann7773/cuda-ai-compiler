@@ -134,3 +134,27 @@ def test_neighbours_are_loaded_with_one_instruction():
     source = c.compile([x @ table(64, 32)], "fake").source
     assert "four(x_in + " in source
     assert c.compile([x @ table(64, 32)], "cpu").source.count("four(") == 0
+
+
+def test_average_of_an_activation_gets_a_kernel_of_its_own():
+    """One kernel for both would have only 32 results, too few to keep a GPU busy."""
+    y = (x @ table(64, 32)).relu()
+    assert len(kernels(y.mean(0))) == 2
+    assert len(kernels(x.sum([0, 1]))) == 1         # two axes of one sum stay together
+
+
+def test_threads_that_move_together_all_have_work():
+    """Images of 7 x 7: with one row for 32 threads, 25 of them would do nothing."""
+    image, w = c.input("image", 64, 49), table(64, 16)
+    y = (image.permute(1, 0) @ w).permute(1, 0).reshape(16, 7, 7)
+    program = c.compile([y], "fake", c.Options(jam=1))
+    assert "columns = 7 * 7," in program.source
+    data = np.random.default_rng(1).normal(size=(64, 49)).astype(np.float32)
+    np.testing.assert_allclose(program(image=data), (w.data.T @ data).reshape(16, 7, 7), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("size, single", [(8, True), (64, False)])
+def test_large_networks_do_not_use_a_single_launch(size, single):
+    a = c.input("a", size, 8 * size)
+    y = (a @ table(8 * size, 8 * size)).relu() @ table(8 * size, 8 * size)
+    assert ("all_kernels" in c.compile([y], "fake").source) == single
