@@ -20,6 +20,8 @@ repeats = how often the kernels would compute it / how many numbers it has
 - **A few repeats of something cheap:** fuse it too, if storing it would not save any memory reads.
 - **Otherwise:** store it. It gets its own kernel.
 
+There is one exception. `relu(x @ w).mean()` computes nothing twice, but as one kernel it has very few results and very much work, and few threads can share it. So a sum inside another sum gets its own kernel, unless both are axes of the same sum.
+
 The compiler goes from the results back to the inputs. When it reaches a tensor, it already knows all kernels that use it.
 
 ## Rows that share a sum
@@ -28,11 +30,13 @@ Softmax divides every number of a row by the sum of that row. By the rule above,
 
 The compiler calls such kernels `rows`. It finds out by itself that softmax, RMSNorm and group normalisation fit this form, even with other steps before and after them.
 
-The shares are put together in rounds, as in a tournament: 8 shares become 4, then 2, then 1. Between the rounds, `__syncthreads()` makes everybody wait. The tests fail if any one of these calls is removed.
+The shares are put together in two steps, in `combine_row` in [cuda.h](../compiler/runtime/cuda.h). First, the 32 threads that move together swap numbers directly (`__shfl_xor_sync`), as in a tournament: after 5 rounds, each of them has the sum of all 32. Then each group of 32 puts its sum into shared memory, and the same tournament adds up these sums. `__syncthreads()` makes everybody wait before and after the writing, because otherwise a thread could read an old number.
 
 ## Filling the GPU
 
 In a matrix multiply, 32 threads that move together compute 32 neighbours in a row of the result. When a language model writes one token, there are only 576 results, and 576 threads leave most of the GPU idle. So with few results, several groups of threads split the sums. `groups_for` in [cuda.h](../compiler/runtime/cuda.h) decides that when the kernel starts, because only then is the number of tokens known.
+
+The 32 neighbours need not be in one row. In an image of 7 x 7, a row has work for only 7 threads, and the other 25 would do nothing. Then `column_axes` in [codegen.py](../compiler/codegen.py) counts through several axes as if they were one.
 
 With many results, no sum is split. Then a block takes the same columns for up to 8 different rows, because those need the same weights at about the same time. `find_place` gives every thread its results.
 

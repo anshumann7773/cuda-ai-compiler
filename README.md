@@ -13,19 +13,23 @@ It compiles the networks of two earlier projects:
 import compiler as c
 
 x = c.input("x", 8, 64)
-y = (x @ c.weight(w) + c.weight(b)).relu()
+y = (x @ c.weight(w, "w") + c.weight(b, "b")).relu()
 program = c.compile([y], target="cuda")
 result = program(x=data)
 ```
 
-A multiplication, an addition and a ReLU become one kernel. This is the generated code without optimisation for several results at once (`jam=1`), slightly shortened:
+A multiplication, an addition and a ReLU become one kernel. This is the generated code, slightly shortened, as [example.py](example.py) prints it. That also works without a GPU.
 
 ```c++
 __global__ void matmul_add_relu(float* out, const float* x_in, const float* w, const float* b, ...) {
     ...                                     // which result does this thread compute?
     float sum1 = 0;
-    for (int i0 = group; i0 < 64; i0 += groups) {
-        sum1 += x_in[64*a0 + i0] * w[32*i0 + a1];
+    for (int i0 = group; i0 < 16; i0 += groups) {
+        const auto v2 = four(x_in + 64*a0 + 4*i0);      // four numbers with one load
+        sum1 += v2.x * w[128*i0 + a1];
+        sum1 += v2.y * w[128*i0 + a1 + 32];
+        sum1 += v2.z * w[128*i0 + a1 + 64];
+        sum1 += v2.w * w[128*i0 + a1 + 96];
     }
     sum1 = combine_columns<Add>(sum1, team, groups, false);
     if (group == 0 && place.exists) {
@@ -33,6 +37,8 @@ __global__ void matmul_add_relu(float* out, const float* x_in, const float* w, c
     }
 }
 ```
+
+The example switches off one optimisation, several results per thread (`jam=1`), because the code would be longer with it.
 
 ## Results
 
@@ -42,16 +48,14 @@ Measured on a Tesla T4 in Google Colab, medians of 3 runs.
 
 | | reading a prompt | writing |
 |---|---|---|
-| **This compiler, 8-bit weights** | **12,246** | **518** |
-| **This compiler, 16-bit weights** | **11,030** | **427** |
-| cuda-llm-engine, first version | 2,209 | 122 |
-| cuda-llm-engine, 16-bit weights | 10,981 | 292 |
-| cuda-llm-engine, 16-bit weights and one launch per token | 11,035 | 417 |
-| cuda-llm-engine, 8-bit weights and one launch per token | 10,778 | 525 |
-| PyTorch, float16 | 6,531 | 26 |
-| PyTorch, float16, `torch.compile` | not measured | 268 |
+| **This compiler, 8-bit weights** | **12,259** | **507** |
+| **This compiler, 16-bit weights** | **11,050** | **421** |
+| cuda-llm-engine, 8-bit weights | 11,423 | 619 |
+| cuda-llm-engine, 16-bit weights | 11,612 | 468 |
+| PyTorch, float16 | 6,517 | 27 |
+| PyTorch, float16, `torch.compile` | 6,681 | 257 |
 
-The numbers come from different Colab sessions. Speeds change by up to about 10% from run to run. The newest version of cuda-llm-engine is ahead again when writing: 495 tokens per second with 16 bits and 650 with 8 bits.
+The compiler, the engine and PyTorch were measured in three different Colab sessions. Speeds change by up to about 10% from run to run. The engine is written for this one model and is still faster at writing. Its softmax and norms use more processors, as [3. What it brings](docs/03-measurements.md) explains.
 
 With 16 bits, the results are the same as with the original weights. 8 bits round them: on 4,925 tokens of text, the perplexity (lower is better) went from 24.97 to 25.02.
 
@@ -59,11 +63,25 @@ With 16 bits, the results are the same as with the original weights. 8 bits roun
 
 | | time |
 |---|---|
-| **This compiler** | **1.6 ms** |
-| PyTorch | 4.0 to 4.5 ms, in five sessions |
-| PyTorch with `torch.compile` | 2.5 to 4.0 ms, in five sessions |
+| **This compiler** | **1.3 to 1.5 ms** |
+| PyTorch | 3.9 to 4.5 ms, in seven sessions |
+| PyTorch with `torch.compile` | 2.3 to 4.0 ms, in seven sessions |
 
 One image is a small job. Larger batches were not measured.
+
+**Well-known image networks** from the ONNX model zoo, one image, next to Microsoft's ONNX Runtime, which uses NVIDIA's cuDNN for convolutions:
+
+| | operations | kernels | this compiler | ONNX Runtime |
+|---|---|---|---|---|
+| MobileNetV2 | 135 | 54 | **1.27 ms** | 1.32 ms |
+| ShuffleNetV2 | 153 | 59 | **1.92 ms** | 1.99 ms |
+| SqueezeNet | 57 | 30 | 1.23 ms | **0.95 ms** |
+| DenseNet-121 | 669 | 184 | 6.73 ms | **5.67 ms** |
+| EfficientNet-Lite4 | 247 | 94 | 4.84 ms | **3.45 ms** |
+| ResNet-18 | 69 | 20 | 4.94 ms | **2.38 ms** |
+| ResNet-50 | 207 | 52 | 10.41 ms | **4.81 ms** |
+
+The results are the same up to rounding. ResNet spends its time in large 3 x 3 convolutions, for which cuDNN has better methods.
 
 What each optimisation brings is in [3. What it brings](docs/03-measurements.md).
 
@@ -83,12 +101,14 @@ The explanations: [1. Tensors are formulas](docs/01-tensors-are-formulas.md), [2
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                                    # about 2 minutes, needs a C++ compiler
+python example.py                                   # shows the generated CUDA code, needs a C++ compiler
+python -m pytest                                    # 2 to 4 minutes
 python tools/download_model.py                      # about 270 MB
 python generate.py "What is gravity?"               # on the CPU
 python generate.py "What is gravity?" --target cuda --int8
 python tools/check_int8.py                          # what rounding to 8 bits costs, a few minutes
 python benchmark.py --target cuda --profile
+python tools/try_networks.py --target cuda          # ResNet and others, needs onnxruntime-gpu
 ```
 
 **On a free GPU:** open [notebooks/colab.ipynb](https://colab.research.google.com/github/anshumann7773/cuda-ai-compiler/blob/main/notebooks/colab.ipynb) in Colab, choose a T4 runtime, then *Runtime > Run all*.
@@ -96,6 +116,7 @@ python benchmark.py --target cuda --profile
 ## How it is tested
 
 - Random networks are compiled and compared with NumPy, with random optimisations switched off.
+- Every ONNX operation that the importer knows is compared with ONNX's own reference program.
 - The U-Net, the language model and a small image classifier have to match PyTorch.
 - The CUDA kernels also run without a GPU, using a small stand-in for CUDA, with their threads in both orders.
 - Some tests check the generated code itself, for example that softmax is one kernel.
@@ -103,6 +124,6 @@ python benchmark.py --target cuda --profile
 ## Limits
 
 - It only runs finished networks. It cannot train them.
-- The importer knows about 35 ONNX operations, and the shapes in an ONNX file have to be fixed.
+- The importer knows about 40 ONNX operations, and all shapes have to be known when it compiles.
 - Kernels are chosen with a simple estimate of memory traffic, not by measuring them.
 - There is no special code for convolutions, where NVIDIA's cuDNN uses much better methods.

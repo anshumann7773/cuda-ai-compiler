@@ -8,25 +8,25 @@ SmolLM2-135M, reading a prompt of 256 tokens and then writing 128:
 
 | | kernels per run | reading, tokens/s | writing, tokens/s |
 |---|---|---|---|
-| one kernel per operation | 1,298 | 964 | 160 |
-| + fusion | 392 | 984 | 217 |
-| + memory layout | 392 | 3,038 | 256 |
-| + unroll and jam | 392 | 8,217 | 260 |
-| + 16-bit weights | 392 | 11,261 | 353 |
-| + one launch | 392 | 11,030 | 427 |
-| + 8-bit weights | 392 | 12,246 | 518 |
+| one kernel per operation | 1,298 | 964 | 161 |
+| + fusion | 392 | 956 | 214 |
+| + memory layout | 392 | 2,917 | 256 |
+| + unroll and jam | 392 | 8,496 | 261 |
+| + 16-bit weights | 392 | 11,499 | 341 |
+| + one launch | 392 | 11,050 | 421 |
+| + 8-bit weights | 392 | 12,259 | 507 |
 
 **Fusion** removes two thirds of the kernels and makes writing a third faster. It hardly helps with reading. There, almost all of the time goes into the large matrix multiplies, and fusion does not make those faster.
 
 **The memory layout** makes reading 3 times as fast. Before, 32 threads that move together loaded numbers from 32 distant places.
 
-**Unroll and jam** makes reading another 2.7 times as fast, but does nothing for writing. With a single token there is only one row, so there are no neighbouring tokens to share the weights with.
+**Unroll and jam** makes reading another 2.9 times as fast, but does nothing for writing. With a single token there is only one row, so there are no neighbouring tokens to share the weights with.
 
 **16-bit weights** help both. Half as many bytes have to come from memory, and one instruction loads two weights.
 
-**One launch** makes writing 21% faster. A prompt of 256 tokens still uses separate kernels, so reading should not change. The small difference shows how much such numbers vary.
+**One launch** makes writing 23% faster. A prompt of 256 tokens still uses separate kernels, so reading should not change. The small difference shows how much such numbers vary.
 
-**8-bit weights** make writing another 21% faster and reading 11%. Unlike all other steps, this one changes the results, because it rounds the weights. `python tools/check_int8.py --target cuda --tokens 6000` lets the model predict the documentation of this project, 4,925 tokens:
+**8-bit weights** make writing another 20% faster and reading 11%. Unlike all other steps, this one changes the results, because it rounds the weights. `python tools/check_int8.py --target cuda --tokens 6000` lets the model predict the documentation of this project, 4,925 tokens:
 
 | | original weights | 8 bits |
 |---|---|---|
@@ -38,18 +38,38 @@ In 96.2% of the cases, the most likely next token stays the same.
 
 | | kernels | time |
 |---|---|---|
-| one kernel per operation | 128 | 2.83 ms |
-| + fusion | 39 | 2.65 ms |
-| + memory layout | 39 | 2.66 ms |
-| + unroll and jam | 39 | 1.62 ms |
-| + 16-bit weights | 39 | 1.57 ms |
-| + one launch | 39 | 1.57 ms |
-| PyTorch | | 4.11 ms |
-| PyTorch with `torch.compile` | | 2.54 ms |
+| one kernel per operation | 128 | 2.88 ms |
+| + fusion | 39 | 2.66 ms |
+| + memory layout | 39 | 2.69 ms |
+| + unroll and jam | 39 | 1.39 ms |
+| + 16-bit weights | 39 | 1.31 ms |
+| + one launch | 39 | 1.31 ms |
+| PyTorch | | 3.90 ms |
+| PyTorch with `torch.compile` | | 2.95 ms |
 
 The last two steps change nothing here. The weights of this network are real 32-bit numbers, and its kernels are so large that the compiler never uses a single launch.
 
-In five sessions, PyTorch took 4.0 to 4.5 ms, `torch.compile` 2.5 to 4.0 ms, and the compiler 1.6 to 1.9 ms.
+In seven sessions, PyTorch took 3.9 to 4.5 ms, `torch.compile` 2.3 to 4.0 ms, and the compiler 1.3 to 1.9 ms. The newest version, with the changes described below, took 1.3 to 1.5 ms.
+
+## Image networks
+
+`python tools/try_networks.py --target cuda` compiles seven well-known networks. The first try gave the right results, but it was slow. The profile and the generated code showed three reasons:
+
+- **Rows that are too short.** At the end of such a network, images have only 7 x 7 pixels. 32 threads that move together took one row of 7, and 25 of them had nothing to do. Now they take several rows.
+- **A sum inside a sum.** The average over the last image had been fused with the convolution before it. That kernel had only 512 results, so few threads shared most of its work. In ResNet-18, it took a third of the time. Now the convolution gets its own kernel.
+- **One launch for too much work.** The compiler counted a 3 x 3 convolution as one multiplication per round, not as nine. So it took SqueezeNet for a tiny network and used the single launch, without unroll and jam.
+
+| | before | after | ONNX Runtime |
+|---|---|---|---|
+| MobileNetV2 | 4.10 ms | 1.27 ms | 1.32 ms |
+| ShuffleNetV2 | 4.49 ms | 1.92 ms | 1.99 ms |
+| SqueezeNet | 6.99 ms | 1.23 ms | 0.95 ms |
+| DenseNet-121 | 11.57 ms | 6.73 ms | 5.67 ms |
+| EfficientNet-Lite4 | 9.54 ms | 4.84 ms | 3.45 ms |
+| ResNet-18 | 10.78 ms | 4.94 ms | 2.38 ms |
+| ResNet-50 | 19.86 ms | 10.41 ms | 4.81 ms |
+
+*Before* was measured in another session. The U-Net gained too, from 1.64 to 1.31 ms. The language model stayed the same, because its rows are long.
 
 ## Two rounds of improvements for reading
 
@@ -115,9 +135,9 @@ The second one is a surprise: twice as many processors work on `down_proj`, and 
 
 ## Where the rest of the time goes
 
-- **Writing:** a token takes 1.9 ms. Reading all 8-bit weights once, about 135 MB, would take about 0.6 ms at the 241 GB/s that cuda-llm-engine measured. Most of the rest is waiting: about 300 times, all blocks wait for each other.
-- **Softmax and the norms** have only 1 to 9 rows for one token, so most processors have nothing to do there. Together they take about 16% of the time. The newest version of cuda-llm-engine shares one row between several blocks and writes 650 tokens per second.
-- **Reading** is as fast as in cuda-llm-engine, which reads 11,035 tokens per second with 16 bits. That engine copies parts of the inputs into shared memory first. The generated kernels reach the same speed without it.
+- **Writing:** a token takes 2.0 ms. Reading all 8-bit weights once, about 135 MB, would take about 0.6 ms at the 241 GB/s that cuda-llm-engine measured. Most of the rest is waiting: about 300 times, all blocks wait for each other.
+- **Softmax and the norms** have only 1 to 9 rows for one token, so most processors have nothing to do there. Together they take about 16% of the time. The newest version of cuda-llm-engine shares one row between several blocks and writes 619 to 650 tokens per second.
+- **Reading** is as fast as in cuda-llm-engine, which read 11,612 tokens per second with 16 bits. That engine copies parts of the inputs into shared memory first. The generated kernels reach the same speed without it.
 
 ## Test yourself
 
@@ -128,4 +148,5 @@ The second one is a surprise: twice as many processors work on `down_proj`, and 
 5. Why can fewer threads be faster?
 6. 8-bit weights have half as many bytes as 16-bit weights. Why is writing not twice as fast?
 7. Why did it help to start each stage at another processor?
-8. What would you build next to make writing faster, and how would you check that it worked?
+8. A convolution has 512 results of 7 x 7. How many of 32 threads work if each group takes one row? And if it takes several?
+9. What would you build next to make writing faster, and how would you check that it worked?
