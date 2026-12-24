@@ -1,11 +1,12 @@
 """Reads ONNX files, the format in which PyTorch and others save finished networks.
 
 An ONNX file lists the operations of a network in order. Each one is translated into the
-compiler's tensors by a small function below. The shapes have to be fixed.
+compiler's tensors by a small function below. All shapes have to be known.
 """
 import numpy as np
 import onnx
-from onnx import numpy_helper
+from onnx import helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 import compiler as c
 from compiler.tensor import Tensor, as_int, operation
@@ -18,8 +19,12 @@ def onnx_operation(function):
     return function
 
 
-def load(path):
-    """Returns the outputs of the network as {name: tensor}."""
+def load(path, **sizes):
+    """Returns the outputs of the network as {name: tensor}.
+
+    Some files leave sizes open and give them a name, usually the number of images. They are
+    set here: load("resnet18.onnx", N=1)
+    """
     model = onnx.load(str(path))
     graph = model.graph
     # Numbers from the file stay NumPy arrays until an operation needs them as tensors:
@@ -27,23 +32,38 @@ def load(path):
     values = {w.name: numpy_helper.to_array(w) for w in graph.initializer}
     for item in graph.input:
         if item.name not in values:
-            sizes = [d.dim_value for d in item.type.tensor_type.shape.dim]
-            if not all(sizes):
-                raise ValueError(f"the input {item.name} needs a fixed shape")
-            values[item.name] = c.input(item.name, *sizes)
+            shape = [d.dim_value or sizes.get(d.dim_param) for d in item.type.tensor_type.shape.dim]
+            if not all(shape):
+                open_sizes = [d.dim_param or "?" for d in item.type.tensor_type.shape.dim if not d.dim_value]
+                raise ValueError(f"the input {item.name} has open sizes, set them: {', '.join(open_sizes)}")
+            values[item.name] = c.input(item.name, *shape)
     names = {id(v): k for k, v in values.items()}
 
     for node in graph.node:
+        arguments = [values[name] if name else None for name in node.input]
+        if not any(isinstance(a, Tensor) for a in arguments):       # all known: compute it now
+            given = {name: a for name, a in zip(node.input, arguments) if name}
+            values.update(zip(node.output, compute_now(node, given, model.opset_import)))
+            continue
         if node.op_type not in OPERATIONS:
             raise ValueError(f"the operation {node.op_type} is not supported yet")
-        arguments = [values[name] if name else None for name in node.input]
         if node.op_type in TENSORS_ONLY:
             arguments = [tensor(a, names) for a in arguments]
-        options = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+        options = {a.name: helper.get_attribute_value(a) for a in node.attribute}
         options = {k: v.decode() if isinstance(v, bytes) else v for k, v in options.items()}
-        # Later outputs, such as the indices of MaxPool, are not supported.
-        values[node.output[0]] = OPERATIONS[node.op_type](*arguments, **options)
+        if node.op_type == "Split":
+            options["count"] = len(node.output)
+        results = OPERATIONS[node.op_type](*arguments, **options)
+        # Other second outputs, such as the indices of MaxPool, are not supported.
+        values.update(zip(node.output, results if isinstance(results, list) else [results]))
     return {o.name: values[o.name] for o in graph.output}
+
+
+def compute_now(node, known, versions):
+    """Runs one operation with ONNX's own, slow reference program."""
+    graph = helper.make_graph([node], node.op_type, [], [helper.make_empty_tensor_value_info(o) for o in node.output],
+                              [numpy_helper.from_array(np.asarray(v), k) for k, v in known.items()])
+    return ReferenceEvaluator(helper.make_model(graph, opset_imports=versions)).run(None, {})
 
 
 def tensor(x, names=None):
@@ -54,7 +74,7 @@ def tensor(x, names=None):
     return c.weight(x, (names or {}).get(id(x)))
 
 
-TENSORS_ONLY = {"Add", "Sub", "Mul", "Div", "MatMul", "Gemm", "Conv", "InstanceNormalization",
+TENSORS_ONLY = {"Add", "Sub", "Mul", "Div", "Max", "Min", "MatMul", "Gemm", "Conv", "InstanceNormalization",
                 "BatchNormalization", "LayerNormalization", "Concat"}
 
 
@@ -70,20 +90,38 @@ for name, function in {
     "Add": lambda a, b: a + b, "Sub": lambda a, b: a - b, "Mul": lambda a, b: a * b,
     "Div": lambda a, b: a / b, "MatMul": lambda a, b: a @ b,
     "Relu": Tensor.relu, "Sigmoid": Tensor.sigmoid, "Tanh": Tensor.tanh, "Exp": Tensor.exp,
-    "Sqrt": Tensor.sqrt, "Erf": Tensor.erf, "Gelu": Tensor.gelu,
+    "Sqrt": Tensor.sqrt, "Erf": Tensor.erf, "Gelu": Tensor.gelu, "Neg": lambda x: -x,
+    "Max": lambda a, b: c.maximum(a, b), "Min": lambda a, b: c.minimum(a, b),
     "Identity": lambda x: x, "Dropout": lambda x, *_, **__: x,
 }.items():
     OPERATIONS[name] = function
 
 
 @onnx_operation
-def Constant(value=None, **_):
-    return numpy_helper.to_array(value)
+def Softmax(x, axis=-1):
+    return x.softmax(axis)
 
 
 @onnx_operation
-def Softmax(x, axis=-1):
-    return x.softmax(axis)
+def Clip(x, low=None, high=None, min=None, max=None):       # old files have the limits as options
+    low, high = min if low is None else low, max if high is None else high
+    x = x if low is None else c.maximum(x, np.asarray(low).item())
+    return x if high is None else c.minimum(x, np.asarray(high).item())
+
+
+@onnx_operation
+def LeakyRelu(x, alpha=0.01):
+    return c.maximum(x, 0) + c.minimum(x, 0) * alpha
+
+
+@onnx_operation
+def HardSigmoid(x, alpha=0.2, beta=0.5):
+    return Clip(x * alpha + beta, 0, 1)
+
+
+@onnx_operation
+def HardSwish(x):
+    return x * HardSigmoid(x, 1 / 6, 0.5)
 
 
 @onnx_operation
@@ -98,10 +136,7 @@ def Gemm(a, b, bias=None, alpha=1.0, beta=1.0, transA=0, transB=0):
 
 @onnx_operation
 def Reshape(x, shape, allowzero=0):
-    old, new = list(x.shape), numbers(shape)
-    if isinstance(x, np.ndarray):
-        return x.reshape(new)
-    old = sizes(x)
+    old, new = sizes(x), numbers(shape)
     new = [old[k] if s == 0 and not allowzero else s for k, s in enumerate(new)]
     if -1 in new:
         new[new.index(-1)] = int(np.prod(old)) // -int(np.prod(new))
@@ -139,6 +174,21 @@ def Concat(*tensors, axis):
 
 
 @onnx_operation
+def Split(x, parts=None, axis=0, split=None, num_outputs=None, count=1):
+    size = sizes(x)[axis]
+    parts = split if parts is None else numbers(parts)
+    if not parts:                                   # equal parts, the last one may be shorter
+        most = -(-size // count)
+        parts = [min(most, size - k * most) for k in range(count)]
+    return [x.slice(axis, sum(parts[:k]), part) for k, part in enumerate(parts)]
+
+
+@onnx_operation
+def Shape(x, start=0, end=None):
+    return np.array(sizes(x)[start:end])
+
+
+@onnx_operation
 def Slice(x, starts, ends, axes=None, steps=None):
     starts, ends = numbers(starts), numbers(ends)
     axes = numbers(axes) if axes is not None else range(len(starts))
@@ -164,11 +214,15 @@ def Pad(x, pads, value=None, axes=None, mode="constant"):
 
 
 @onnx_operation
-def Resize(x, roi=None, scales=None, new_sizes=None, mode="nearest", **options):
+def Resize(x, roi=None, scales=None, new_sizes=None, mode="nearest",
+           coordinate_transformation_mode="half_pixel", nearest_mode="round_prefer_floor", **_):
     old = sizes(x)
     new = numbers(new_sizes) if new_sizes is not None else \
         [int(s * f) for s, f in zip(old, np.asarray(scales).ravel())]
-    if mode != "nearest" or any(b % a for a, b in zip(old, new)):
+    # Which number is the nearest one? Only these answers mean  a b c -> a a b b c c.
+    repeats = (nearest_mode == "floor" if coordinate_transformation_mode == "asymmetric" else
+               "half_pixel" in coordinate_transformation_mode and nearest_mode.startswith("round"))
+    if mode != "nearest" or not repeats or any(b % a for a, b in zip(old, new)):
         raise ValueError("Resize can only repeat every number a whole number of times")
     for axis, (a, b) in enumerate(zip(old, new)):
         if a != b:
@@ -178,14 +232,23 @@ def Resize(x, roi=None, scales=None, new_sizes=None, mode="nearest", **options):
 
 # --- sums and norms ---
 
-@onnx_operation
-def ReduceMean(x, axes=None, keepdims=1, **_):
-    return x.mean(None if axes is None else numbers(axes), bool(keepdims))
+def chosen(axes):
+    """None means all axes."""
+    return None if axes is None or not np.size(axes) else numbers(axes)
 
 
 @onnx_operation
-def ReduceSum(x, axes=None, keepdims=1, **_):
-    return x.sum(None if axes is None else numbers(axes), bool(keepdims))
+def ReduceMean(x, axes=None, keepdims=1, noop_with_empty_axes=0):
+    if noop_with_empty_axes and chosen(axes) is None:
+        return x
+    return x.mean(chosen(axes), bool(keepdims))
+
+
+@onnx_operation
+def ReduceSum(x, axes=None, keepdims=1, noop_with_empty_axes=0):
+    if noop_with_empty_axes and chosen(axes) is None:
+        return x
+    return x.sum(chosen(axes), bool(keepdims))
 
 
 @onnx_operation

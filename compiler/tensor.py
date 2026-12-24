@@ -155,7 +155,15 @@ class Tensor:
 
     @operation
     def matmul(self, other):
-        """self[..., m, k] @ other[..., k, n]"""
+        """self[..., m, k] @ other[..., k, n]. A tensor with one axis counts as a row or a column."""
+        if self.rank == 1:
+            result = self.reshape(1, *self.shape) @ other
+            return result.reshape(*result.shape[:-2], *result.shape[-1:])
+        if other.rank == 1:
+            result = self @ other.reshape(*other.shape, 1)
+            return result.reshape(*result.shape[:-1])
+        if self.shape[-1] is not other.shape[-2]:
+            raise ValueError(f"cannot multiply {self} and {other}")
         rows = self.reshape(*self.shape[:-1], 1, self.shape[-1])
         columns = other.transpose(-1, -2)
         columns = columns.reshape(*columns.shape[:-2], 1, *columns.shape[-2:])
