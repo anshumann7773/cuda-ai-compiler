@@ -224,6 +224,12 @@ class Tensor:
 
     def slice(self, axis, start, size, step=1):
         axis %= self.rank
+        first, count = size_of(start), size_of(size)
+        beyond = first + (count - 1) * step - self.shape[axis]
+        # Sizes can be unknown until the program runs, so this finds only what is wrong for all of them.
+        if first.bounds[1] < 0 or count.bounds[1] < 0 or (beyond.bounds[0] >= 0 and count.bounds[0] > 0):
+            raise ValueError(f"cannot slice {size} numbers from {start} in steps of {step} "
+                             f"out of axis {axis} of {self}")
         shape = [*self.shape[:axis], size, *self.shape[axis + 1:]]
         return self._view(shape, lambda at: [*at[:axis], at[axis] * step + start, *at[axis + 1:]])
 
@@ -231,6 +237,8 @@ class Tensor:
         """Adds a last axis that runs over the `size` numbers of a sliding window."""
         axis %= self.rank
         count = (as_int(self.shape[axis]) - dilation * (size - 1) - 1) // stride + 1
+        if count < 1:
+            raise ValueError(f"a window of {size} numbers does not fit into axis {axis} of {self}")
         shape = [*self.shape[:axis], count, *self.shape[axis + 1:], size]
         return self._view(shape, lambda at: [*at[:axis], at[axis] * stride + at[-1] * dilation,
                                              *at[axis + 1:-1]])
@@ -260,6 +268,9 @@ class Tensor:
 
     def take(self, rows):
         """self[rows]: picks rows by number, as an embedding table does."""
+        if rows.limit and rows.limit > largest(self.shape[0]):
+            raise ValueError(f"{rows} can be up to {rows.limit - 1}, but {self} has only {self.shape[0]} rows")
+
         def formula(at, read):
             return read(self, [read(rows, at[:rows.rank]), *at[rows.rank:]])
         return Tensor("map", [*rows.shape, *self.shape[1:]], [self, rows], formula)
@@ -363,6 +374,10 @@ def where(smaller, larger, yes, no):
 def concat(tensors, axis):
     """Joins tensors along one axis."""
     axis %= tensors[0].rank
+    for t in tensors[1:]:
+        if t.rank != tensors[0].rank or any(a is not b for k, (a, b) in enumerate(zip(t.shape, tensors[0].shape))
+                                            if k != axis):
+            raise ValueError(f"cannot join {tensors[0]} and {t} along axis {axis}")
     ends = list(itertools.accumulate(t.shape[axis] for t in tensors))
 
     def formula(at, read):
