@@ -48,8 +48,8 @@ Measured on a Tesla T4 in Google Colab, medians of 3 runs.
 
 | | reading a prompt | writing |
 |---|---|---|
-| **This compiler, 8-bit weights** | **12,259** | **507** |
-| **This compiler, 16-bit weights** | **11,050** | **421** |
+| **This compiler, 8-bit weights** | **12,922** | **521** |
+| **This compiler, 16-bit weights** | **10,796** | **430** |
 | cuda-llm-engine, 8-bit weights | 11,423 | 619 |
 | cuda-llm-engine, 16-bit weights | 11,612 | 468 |
 | PyTorch, float16 | 6,517 | 27 |
@@ -64,8 +64,8 @@ With 16 bits, the results are the same as with the original weights. 8 bits roun
 | | time |
 |---|---|
 | **This compiler** | **1.3 to 1.5 ms** |
-| PyTorch | 3.9 to 4.5 ms, in seven sessions |
-| PyTorch with `torch.compile` | 2.3 to 4.0 ms, in seven sessions |
+| PyTorch | 3.6 to 4.5 ms, in eight sessions |
+| PyTorch with `torch.compile` | 2.3 to 4.0 ms, in eight sessions |
 
 One image is a small job. Larger batches were not measured.
 
@@ -73,15 +73,15 @@ One image is a small job. Larger batches were not measured.
 
 | | operations | kernels | this compiler | ONNX Runtime |
 |---|---|---|---|---|
-| MobileNetV2 | 135 | 54 | **1.27 ms** | 1.32 ms |
-| ShuffleNetV2 | 153 | 59 | **1.92 ms** | 1.99 ms |
-| SqueezeNet | 57 | 30 | 1.23 ms | **0.95 ms** |
-| DenseNet-121 | 669 | 184 | 6.73 ms | **5.67 ms** |
-| EfficientNet-Lite4 | 247 | 94 | 4.84 ms | **3.45 ms** |
-| ResNet-18 | 69 | 20 | 4.94 ms | **2.38 ms** |
-| ResNet-50 | 207 | 52 | 10.41 ms | **4.81 ms** |
+| MobileNetV2 | 135 | 54 | **1.30 ms** | 1.57 ms |
+| ShuffleNetV2 | 153 | 59 | **0.96 ms** | 1.45 ms |
+| SqueezeNet | 57 | 30 | 1.17 ms | **0.86 ms** |
+| DenseNet-121 | 669 | 184 | 6.51 ms | **5.50 ms** |
+| EfficientNet-Lite4 | 247 | 94 | 4.44 ms | **3.40 ms** |
+| ResNet-18 | 81 | 32 | 3.13 ms | **2.27 ms** |
+| ResNet-50 | 225 | 70 | 7.76 ms | **4.53 ms** |
 
-The results are the same up to rounding. ResNet spends its time in large 3 x 3 convolutions, for which cuDNN has better methods.
+The results are the same up to rounding. ResNet spends its time in large convolutions. The compiler uses [Winograd's method](models/winograd.py) for those with 3 x 3 pixels and many channels, which made ResNet-18 1.5 times as fast. cuDNN is still ahead there.
 
 What each optimisation brings is in [3. What it brings](docs/03-measurements.md).
 
@@ -89,7 +89,7 @@ What each optimisation brings is in [3. What it brings](docs/03-measurements.md)
 
 | Step | File | What happens |
 |---|---|---|
-| Read the network | [onnx_import.py](models/onnx_import.py), [tensor.py](compiler/tensor.py) | every tensor becomes a shape and a formula |
+| Read the network | [onnx_import.py](models/onnx_import.py), [winograd.py](models/winograd.py), [tensor.py](compiler/tensor.py) | every tensor becomes a shape and a formula |
 | Simplify | [expr.py](compiler/expr.py) | reshaping and slicing cancel out, equal work is found |
 | Fuse | [fuse.py](compiler/fuse.py) | decides what to store, joins the rest into kernels |
 | Plan the memory | [plan.py](compiler/plan.py) | order of the numbers, unroll and jam, shared memory, order of the kernels |
@@ -116,7 +116,7 @@ python tools/try_networks.py --target cuda          # ResNet and others, needs o
 ## How it is tested
 
 - Random networks are compiled and compared with NumPy, with random optimisations switched off.
-- Every ONNX operation that the importer knows is compared with ONNX's own reference program.
+- Every ONNX operation that the importer knows is compared with ONNX's own reference program. The rules of older files are tested too.
 - The U-Net, the language model and a small image classifier have to match PyTorch.
 - The CUDA kernels also run without a GPU, using a small stand-in for CUDA, with their threads in both orders.
 - Some tests check the generated code itself, for example that softmax is one kernel.
@@ -126,4 +126,6 @@ python tools/try_networks.py --target cuda          # ResNet and others, needs o
 - It only runs finished networks. It cannot train them.
 - The importer knows about 40 ONNX operations, and all shapes have to be known when it compiles.
 - Kernels are chosen with a simple estimate of memory traffic, not by measuring them.
-- There is no special code for convolutions, where NVIDIA's cuDNN uses much better methods.
+- For convolutions, NVIDIA's cuDNN chooses between more methods. This compiler has two: the usual one, and Winograd's for large 3 x 3 convolutions.
+
+I built this project with the help of an AI coding assistant.

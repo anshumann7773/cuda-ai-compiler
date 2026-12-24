@@ -48,13 +48,21 @@ def device_name(target):
     return subprocess.check_output(command, text=True).strip()
 
 
+def warm_up(run, seconds=3):
+    """The T4 raises its clock in steps. In the first seconds it is only about half as fast."""
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        run()
+
+
 def median_ms(run, repeats=30):
+    warm_up(run)
     times = []
-    for _ in range(repeats + 10):
+    for _ in range(repeats):
         start = time.perf_counter()
         run()
         times.append(time.perf_counter() - start)
-    return 1000 * statistics.median(times[10:])         # the first runs warm up
+    return 1000 * statistics.median(times)
 
 
 def llm_speed(model, count):
@@ -125,7 +133,7 @@ def benchmark_llm(target, runs, profile):
     result = {}
     for name, (options, int8) in LLM_VERSIONS.items():      # one at a time, to save memory
         model = LanguageModel(LLM, target, options, int8=int8)
-        llm_speed(model, 5)
+        warm_up(lambda: llm_speed(model, 5))
         reading, writing = (statistics.median(v) for v in zip(
             *(llm_speed(model, COUNT[target]) for _ in range(runs))))
         kernels = len(model.program.kernels)

@@ -36,7 +36,7 @@ def main():
     if args.target == "cuda":
         onnxruntime.preload_dlls()              # finds the CUDA libraries that come with PyTorch
     provider = "CUDAExecutionProvider" if args.target == "cuda" else "CPUExecutionProvider"
-    repeats = 1 if args.target == "fake" else 20
+    repeats = 1 if args.target == "fake" else 30
 
     table = {}
     print(f"{'':20}{'operations':>11}{'kernels':>9}{'this compiler':>15}{'ONNX Runtime':>14}   largest difference")
