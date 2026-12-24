@@ -100,8 +100,8 @@ class Program:
         for tensor in self.inputs:
             if tensor.name not in arguments:
                 raise ValueError(f"the input {tensor} is missing")
-            array = np.ascontiguousarray(arguments.pop(tensor.name),
-                                         np.int32 if tensor.type == "int" else np.float32)
+            given = np.asarray(arguments.pop(tensor.name))
+            array = given.astype(np.int32 if tensor.type == "int" else np.float32, order="C", copy=False)
             if array.ndim != tensor.rank:
                 raise ValueError(f"{tensor} got an array of shape {array.shape}")
             for size, actual in zip(tensor.shape, array.shape):
@@ -109,8 +109,11 @@ class Program:
                     values.setdefault(size, actual)
             if array.shape != self._shape(tensor, values):
                 raise ValueError(f"{tensor} got an array of shape {array.shape}")
-            if tensor.type == "int" and array.size and not (0 <= array.min() and array.max() < tensor.limit):
+            # Looks at the numbers as they were given. Large ones would change on the way to 32 bits.
+            if tensor.type == "int" and given.size and not (0 <= given.min() and given.max() < tensor.limit):
                 raise ValueError(f"{tensor} has to stay between 0 and {tensor.limit - 1}")
+            if tensor.type == "int" and (array != given).any():
+                raise ValueError(f"{tensor} needs whole numbers")
             arrays.append(array)
         if arguments:
             raise ValueError(f"unknown arguments: {', '.join(arguments)}")
@@ -161,7 +164,7 @@ def pack(data):
     8 bits are enough for small whole numbers. 16 bits (bfloat16) are the upper half of a float,
     and they are enough if the lower half is always zero.
     """
-    if np.abs(data).max() <= 127 and (data == np.round(data)).all():
+    if np.abs(data).max(initial=0) <= 127 and (data == np.round(data)).all():
         return data.astype(np.int8)
     bits = np.ascontiguousarray(data).view(np.uint32).reshape(data.shape)
     return None if (bits & 0xFFFF).any() else (bits >> 16).astype(np.uint16)
@@ -195,13 +198,21 @@ def build_command(target):
     include = f"-I{RUNTIME}"
     if target == "cuda":
         return [os.environ.get("NVCC", "nvcc"), "-O3", "-std=c++17", "-shared", "-Xcompiler", "-fPIC", include]
-    flags = ["-O3", "-std=c++17", "-shared", "-fPIC", "-ffp-contract=fast", "-Wno-unknown-pragmas", include]
+    flags = ["-std=c++17", "-shared", "-fPIC", "-ffp-contract=fast", "-Wno-unknown-pragmas", include]
+    mac = platform.system() == "Darwin"
+    compiler = os.environ.get("CXX", "c++" if mac else "g++")
     if target == "fake":
-        return [os.environ.get("CXX", "g++"), *flags, "-O1", "-fopenmp", f"-I{RUNTIME / 'fake'}"]
-    if platform.system() == "Darwin":
-        # Apple's compiler needs a separate library for threads: brew install libomp
-        libomp = Path("/opt/homebrew/opt/libomp")
-        threads = (["-Xpreprocessor", "-fopenmp", f"-I{libomp}/include", f"-L{libomp}/lib", "-lomp"]
-                   if libomp.exists() else ["-fopenmp-simd"])
-        return ["c++", *flags, "-mcpu=native", *threads]
-    return [os.environ.get("CXX", "g++"), *flags, "-march=native", "-fopenmp"]
+        # macOS hides the functions that the fibers need, unless they are asked for.
+        fibers = ["-D_XOPEN_SOURCE=700", "-D_DARWIN_C_SOURCE", "-Wno-deprecated-declarations"] if mac else []
+        return [compiler, *flags, "-O1", *thread_flags(mac), *fibers, f"-I{RUNTIME / 'fake'}"]
+    return [compiler, *flags, "-O3", "-mcpu=native" if mac else "-march=native", *thread_flags(mac)]
+
+
+def thread_flags(mac):
+    if not mac:
+        return ["-fopenmp"]
+    # Apple's compiler needs a separate library for threads: brew install libomp
+    libomp = Path("/opt/homebrew/opt/libomp")
+    if libomp.exists():
+        return ["-Xpreprocessor", "-fopenmp", f"-I{libomp}/include", f"-L{libomp}/lib", "-lomp"]
+    return ["-fopenmp-simd"]
