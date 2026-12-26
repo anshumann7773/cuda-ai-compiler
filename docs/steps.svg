@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" role="img">
+<title>Tokens per second after each optimisation of the compiler</title>
+<rect width="760" height="340" fill="#ffffff"/>
+<text x="20" y="30" font-size="17" font-weight="600" fill="#191919">What each optimisation brings</text>
+<text x="20" y="50" fill="#666666">SmolLM2-135M on a Tesla T4, tokens per second, higher is better. Each half has its own scale.</text>
+<text x="200" y="117" text-anchor="end" fill="#191919">one kernel per operation</text>
+<text x="200" y="149" text-anchor="end" fill="#191919">+ fusion</text>
+<text x="200" y="181" text-anchor="end" fill="#191919">+ memory layout</text>
+<text x="200" y="213" text-anchor="end" fill="#191919">+ unroll and jam</text>
+<text x="200" y="245" text-anchor="end" fill="#191919">+ 16-bit weights</text>
+<text x="200" y="277" text-anchor="end" fill="#191919">+ one launch</text>
+<text x="200" y="309" text-anchor="end" fill="#191919">+ 8-bit weights</text>
+<text x="210" y="86" font-weight="600" fill="#191919">Reading a prompt</text><path d="M210 96V320" stroke="#c2c2c2"/>
+<rect x="210" y="103.0" width="14.9" height="18" rx="3" fill="#257de0"/><text x="231.9" y="117.0" fill="#191919">960</text>
+<rect x="210" y="135.0" width="14.7" height="18" rx="3" fill="#257de0"/><text x="231.7" y="149.0" fill="#191919">952</text>
+<rect x="210" y="167.0" width="44.3" height="18" rx="3" fill="#257de0"/><text x="261.3" y="181.0" fill="#191919">2,863</text>
+<rect x="210" y="199.0" width="135.4" height="18" rx="3" fill="#257de0"/><text x="352.4" y="213.0" fill="#191919">8,746</text>
+<rect x="210" y="231.0" width="176.7" height="18" rx="3" fill="#257de0"/><text x="393.7" y="245.0" fill="#191919">11,420</text>
+<rect x="210" y="263.0" width="167.1" height="18" rx="3" fill="#257de0"/><text x="384.1" y="277.0" fill="#191919">10,796</text>
+<rect x="210" y="295.0" width="200.0" height="18" rx="3" fill="#257de0"/><text x="417.0" y="309.0" fill="#191919">12,922</text>
+<text x="490" y="86" font-weight="600" fill="#191919">Writing</text><path d="M490 96V320" stroke="#c2c2c2"/>
+<rect x="490" y="103.0" width="61.7" height="18" rx="3" fill="#257de0"/><text x="558.7" y="117.0" fill="#191919">161</text>
+<rect x="490" y="135.0" width="81.9" height="18" rx="3" fill="#257de0"/><text x="578.9" y="149.0" fill="#191919">213</text>
+<rect x="490" y="167.0" width="100.0" height="18" rx="3" fill="#257de0"/><text x="597.0" y="181.0" fill="#191919">261</text>
+<rect x="490" y="199.0" width="98.8" height="18" rx="3" fill="#257de0"/><text x="595.8" y="213.0" fill="#191919">258</text>
+<rect x="490" y="231.0" width="135.3" height="18" rx="3" fill="#257de0"/><text x="632.3" y="245.0" fill="#191919">352</text>
+<rect x="490" y="263.0" width="165.1" height="18" rx="3" fill="#257de0"/><text x="662.1" y="277.0" fill="#191919">430</text>
+<rect x="490" y="295.0" width="200.0" height="18" rx="3" fill="#257de0"/><text x="697.0" y="309.0" fill="#191919">521</text>
+</svg>

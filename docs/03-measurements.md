@@ -159,8 +159,8 @@ The second one is a surprise: twice as many processors work on `down_proj`, and 
 ## Where the rest of the time goes
 
 - **Writing:** a token takes 1.9 ms. Reading all 8-bit weights once, about 135 MB, would take about 0.6 ms at the 241 GB/s that cuda-llm-engine measured. Most of the rest is waiting: about 300 times, all blocks wait for each other.
-- **Softmax and the norms** have only 1 to 9 rows for one token, so most processors have nothing to do there. Together they take about 16% of the time. The newest version of cuda-llm-engine shares one row between several blocks and writes 619 to 650 tokens per second.
-- **Reading** is as fast as in cuda-llm-engine, which read 11,612 tokens per second with 16 bits. That engine copies parts of the inputs into shared memory first. The generated kernels reach the same speed without it.
+- **Softmax and the norms** have only 1 to 9 rows for one token, so most processors have nothing to do there. Together they take about 16% of the time. The newest version of cuda-llm-engine shares one row between several blocks and writes 650 tokens per second.
+- **Reading** is as fast as in cuda-llm-engine, which reads 11,839 tokens per second with 16 bits. That engine copies parts of the inputs into shared memory first. The generated kernels reach the same speed without it.
 
 ## Test yourself
 

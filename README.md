@@ -50,14 +50,16 @@ Measured on a Tesla T4 in Google Colab, medians of 3 runs.
 |---|---|---|
 | **This compiler, 8-bit weights** | **12,922** | **521** |
 | **This compiler, 16-bit weights** | **10,796** | **430** |
-| cuda-llm-engine, 8-bit weights | 11,423 | 619 |
-| cuda-llm-engine, 16-bit weights | 11,612 | 468 |
+| cuda-llm-engine, 8-bit weights | 11,338 | 650 |
+| cuda-llm-engine, 16-bit weights | 11,839 | 495 |
 | PyTorch, float16 | 6,517 | 27 |
 | PyTorch, float16, `torch.compile` | 6,681 | 257 |
 
 The compiler, the engine and PyTorch were measured in three different Colab sessions. Speeds change by up to about 10% from run to run. The engine is written for this one model and is still faster at writing. Its softmax and norms use more processors, as [3. What it brings](docs/03-measurements.md) explains.
 
 With 16 bits, the results are the same as with the original weights. 8 bits round them: on 4,925 tokens of text, the perplexity (lower is better) went from 24.97 to 25.02.
+
+![What each optimisation brings, for reading and for writing](docs/steps.svg)
 
 **U-Net of the fluid simulator**, one image, including the copies to and from the GPU:
 
